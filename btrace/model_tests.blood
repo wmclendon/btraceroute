@@ -1,12 +1,15 @@
 namespace btrace.model
 
-test "default config matches Phase 1 CLI defaults" {
+test "default config matches Phase 2 CLI defaults" {
     let c = Config.default()
     assert c.proto is .Udp
     assert c.first_ttl == 1
     assert c.max_ttl == 30
     assert c.probes == 3
     assert c.wait_ns == 1_000_000_000
+    assert c.flows == 6
+    assert !c.mda
+    assert c.max_flows == 32
 }
 
 test "ipv4_text prints dotted quads" {

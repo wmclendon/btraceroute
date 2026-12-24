@@ -1,0 +1,30 @@
+namespace btrace.mda
+
+test "MDA 95 percent table matches the published n(k) thresholds" {
+    assert probes_95(2) == 6
+    assert probes_95(3) == 11
+    assert probes_95(4) == 16
+    assert probes_95(5) == 21
+    assert probes_95(6) == 27
+}
+
+test "needed_after uses n(k+1) so one next-hop still asks for 6 probes" {
+    assert needed_after(0) == 0
+    assert needed_after(1) == 6
+    assert needed_after(2) == 11
+    assert needed_after(3) == 16
+}
+
+test "target_flows expands a two-way branch from 6 flows to 11" {
+    let r0 = btrace.model.Responder { addr: 1, kind: .TimeExceeded, flows: [0], sent: 3, recv: 3, loss_pct: 0.0, min_ns: 1, avg_ns: 1, max_ns: 1 }
+    let r1 = btrace.model.Responder { addr: 2, kind: .TimeExceeded, flows: [1], sent: 3, recv: 3, loss_pct: 0.0, min_ns: 1, avg_ns: 1, max_ns: 1 }
+    let hop = btrace.model.MergedHop { ttl: 2, responders: [r0, r1], silent_flows: [], sent: 6, recv: 6, loss_pct: 0.0, branch: true }
+    assert target_flows([hop], 32) == 11
+}
+
+test "satisfied is true once flow count meets the MDA target" {
+    let r0 = btrace.model.Responder { addr: 1, kind: .TimeExceeded, flows: [0], sent: 3, recv: 3, loss_pct: 0.0, min_ns: 1, avg_ns: 1, max_ns: 1 }
+    let hop = btrace.model.MergedHop { ttl: 1, responders: [r0], silent_flows: [], sent: 3, recv: 3, loss_pct: 0.0, branch: false }
+    assert !satisfied([hop.clone()], 3)
+    assert satisfied([hop], 6)
+}

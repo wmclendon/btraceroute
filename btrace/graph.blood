@@ -1,0 +1,424 @@
+namespace btrace.graph
+
+/// Role of a node in the discovered path graph.
+@derive(Copy, Eq, Show, std.Json)
+pub enum NodeKind {
+    Source
+    Router
+    Silent
+    Destination
+}
+
+/// One vertex: source, router, silent placeholder, or destination.
+@derive(std.Json)
+pub struct Node {
+    pub id: u64
+    pub kind: NodeKind
+    pub addr: u32
+    pub hostname: str
+    pub min_ns: u64
+    pub avg_ns: u64
+    pub max_ns: u64
+    pub loss_pct: f64
+    pub sent: u64
+    pub recv: u64
+    pub ttls: Vec<u8>
+    pub flows: Vec<u64>
+}
+
+/// Directed hop between two nodes, tagged with the flows that used it.
+@derive(std.Json)
+pub struct Edge {
+    pub from: u64
+    pub to: u64
+    pub flows: Vec<u64>
+    pub probes: u64
+    pub delta_ns: u64
+    pub loss_pct: f64
+    pub branch: bool
+    pub merge: bool
+    pub looped: bool
+}
+
+/// One routing loop observation.
+@derive(Copy, Eq, std.Json)
+pub struct LoopHit {
+    pub flow_id: u64
+    pub addr: u32
+    pub first_ttl: u8
+    pub second_ttl: u8
+}
+
+/// Distinct end-to-end path and the flows that followed it.
+@derive(std.Json)
+pub struct Path {
+    pub id: u64
+    pub nodes: Vec<u64>
+    pub flows: Vec<u64>
+    pub latency_ns: u64
+    pub loss_pct: f64
+    pub reached: bool
+}
+
+/// Directed path graph consumed by text, JSON, and later live renderers.
+@derive(std.Json)
+pub struct PathGraph {
+    pub nodes: Vec<Node>
+    pub edges: Vec<Edge>
+    pub branches: Vec<u64>
+    pub merges: Vec<u64>
+    pub loops: Vec<LoopHit>
+    pub paths: Vec<Path>
+}
+
+priv fn push_unique_u8(mut xs: Vec<u8>, v: u8) {
+    if !xs.contains(v) {
+        xs.push(v)
+    }
+}
+
+priv fn push_unique_u64(mut xs: Vec<u64>, v: u64) {
+    if !xs.contains(v) {
+        xs.push(v)
+    }
+}
+
+priv fn empty_node(id: u64, kind: NodeKind, addr: u32) -> Node {
+    Node {
+        id,
+        kind,
+        addr,
+        hostname: if kind is .Silent { "*" } else if addr == 0 { "" } else { btrace.model.ipv4_text(addr) },
+        min_ns: 0,
+        avg_ns: 0,
+        max_ns: 0,
+        loss_pct: 0.0,
+        sent: 0,
+        recv: 0,
+        ttls: [],
+        flows: [],
+    }
+}
+
+priv fn find_ip(nodes: Vec<Node>, addr: u32) -> Option<u64> {
+    for n in nodes {
+        if (n.kind is .Router | .Destination) && n.addr == addr {
+            return .Some(n.id)
+        }
+    }
+    .None
+}
+
+priv fn find_silent(nodes: Vec<Node>, edges: Vec<Edge>, ttl: u8, pred: u64) -> Option<u64> {
+    for n in nodes {
+        if n.kind is .Silent && n.ttls.contains(ttl) {
+            for e in edges {
+                if e.from == pred && e.to == n.id {
+                    return .Some(n.id)
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn ensure_ip(move nodes: Vec<Node>, addr: u32, dest: u32) -> (Vec<Node>, u64) {
+    if find_ip(nodes, addr) is .Some(id) {
+        return (nodes, id)
+    }
+    let id = nodes.len()
+    let kind = if addr == dest { NodeKind.Destination } else { NodeKind.Router }
+    nodes.push(empty_node(id, kind, addr))
+    (nodes, id)
+}
+
+priv fn ensure_silent(move nodes: Vec<Node>, edges: Vec<Edge>, ttl: u8, pred: u64, flow_id: u64) -> (Vec<Node>, u64) {
+    if find_silent(nodes, edges, ttl, pred) is .Some(id) {
+        return (nodes, id)
+    }
+    let id = nodes.len()
+    let node = empty_node(id, .Silent, 0)
+    node.ttls.push(ttl)
+    node.flows.push(flow_id)
+    nodes.push(move node)
+    (nodes, id)
+}
+
+priv fn add_probe_stats(move node: Node, hop: btrace.model.Hop, flow_id: u64) -> Node {
+    push_unique_u8(mut node.ttls, hop.ttl)
+    push_unique_u64(mut node.flows, flow_id)
+    let sent = node.sent
+    let recv = node.recv
+    let min_ns = node.min_ns
+    let max_ns = node.max_ns
+    let sum = node.avg_ns * node.recv
+    for p in hop.probes {
+        sent += 1
+        if p.replied {
+            recv += 1
+            if recv == 1 || p.rtt_ns < min_ns {
+                min_ns = p.rtt_ns
+            }
+            if p.rtt_ns > max_ns {
+                max_ns = p.rtt_ns
+            }
+            sum += p.rtt_ns
+        }
+    }
+    node.sent = sent
+    node.recv = recv
+    node.min_ns = min_ns
+    node.max_ns = max_ns
+    node.avg_ns = if recv == 0 { 0 } else { sum / recv }
+    node.loss_pct = if sent == 0 { 0.0 } else { ((sent - recv).to_f64() * 100.0) / sent.to_f64() }
+    node
+}
+
+priv fn find_edge(edges: Vec<Edge>, from: u64, to: u64) -> Option<u64> {
+    loop (i: u64 = 0) {
+        if i >= edges.len() {
+            break Option<u64>.None
+        }
+        if edges[i].from == from && edges[i].to == to {
+            break .Some(i)
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn add_edge(move edges: Vec<Edge>, from: u64, to: u64, flow_id: u64, probes: u64, delta_ns: u64, loss_pct: f64) -> Vec<Edge> {
+    if find_edge(edges, from, to) is .Some(idx) {
+        let e = edges[idx].clone()
+        push_unique_u64(mut e.flows, flow_id)
+        e.probes += probes
+        if e.delta_ns == 0 || (delta_ns != 0 && delta_ns < e.delta_ns) {
+            e.delta_ns = delta_ns
+        }
+        if loss_pct > e.loss_pct {
+            e.loss_pct = loss_pct
+        }
+        edges[idx] = move e
+        return edges
+    }
+    edges.push(Edge {
+        from,
+        to,
+        flows: [flow_id],
+        probes,
+        delta_ns,
+        loss_pct,
+        branch: false,
+        merge: false,
+        looped: false,
+    })
+    edges
+}
+
+priv fn hop_avg(hop: btrace.model.Hop) -> u64 {
+    btrace.stats.hop_stats(hop).avg_ns
+}
+
+priv fn hop_loss(hop: btrace.model.Hop) -> f64 {
+    btrace.stats.hop_stats(hop).loss_pct
+}
+
+priv fn out_degree(edges: Vec<Edge>, id: u64) -> u64 {
+    let n: u64 = 0
+    for e in edges {
+        if e.from == id {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn in_degree(edges: Vec<Edge>, id: u64) -> u64 {
+    let n: u64 = 0
+    for e in edges {
+        if e.to == id {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn neighbors(edges: Vec<Edge>, id: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for e in edges {
+        if e.from == id {
+            out.push(e.to)
+        }
+    }
+    out
+}
+
+priv fn graph_has_cycle(edges: Vec<Edge>, node_count: u64) -> bool {
+    let color: Vec<u64> = []
+    for _ in 0..node_count {
+        color.push(0)
+    }
+    for start in 0..node_count {
+        if color[start] == 0 && dfs_cycle(edges, start, mut color) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn dfs_cycle(edges: Vec<Edge>, start: u64, mut color: Vec<u64>) -> bool {
+    let st: Vec<u64> = [start]
+    let ix: Vec<u64> = [0]
+    color[start] = 1
+    loop {
+        if st.len() == 0 {
+            break false
+        }
+        let u = st[st.len() - 1]
+        let nbrs = neighbors(edges, u)
+        let i = ix[ix.len() - 1]
+        if i >= nbrs.len() {
+            color[u] = 2
+            st.pop() ?? 0
+            ix.pop() ?? 0
+            continue
+        }
+        ix[ix.len() - 1] = i + 1
+        let v = nbrs[i]
+        if v < color.len() && color[v] == 1 {
+            break true
+        }
+        if v < color.len() && color[v] == 0 {
+            color[v] = 1
+            st.push(v)
+            ix.push(0)
+        }
+        continue
+    }
+}
+
+priv fn same_path(a: Vec<u64>, b: Vec<u64>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn find_same_path(paths: Vec<Path>, nodes: Vec<u64>) -> Option<u64> {
+    loop (i: u64 = 0) {
+        if i >= paths.len() {
+            break Option<u64>.None
+        }
+        if same_path(paths[i].nodes, nodes) {
+            break .Some(i)
+        }
+        continue(i + 1)
+    }
+}
+
+/// Build a `PathGraph` from per-flow traces. Silent hops are keyed by TTL and predecessor so distinct branches stay separate.
+pub fn build(src: u32, dest: u32, flows: Vec<btrace.model.FlowTrace>) -> PathGraph {
+    let nodes: Vec<Node> = []
+    let source = empty_node(0, .Source, src)
+    source.hostname = btrace.model.ipv4_text(src)
+    nodes.push(move source)
+    let edges: Vec<Edge> = []
+    let loops: Vec<LoopHit> = []
+    let raw_paths: Vec<Path> = []
+
+    for flow in flows {
+        let seen: Map<u32, u8> = Map.new()
+        let seq: Vec<u64> = [0]
+        let prev: u64 = 0
+        let prev_rtt: u64 = 0
+        let loss_sum: f64 = 0.0
+        let loss_n: u64 = 0
+        let last_rtt: u64 = 0
+        for hop in flow.hops {
+            let placed = if hop.kind is .Silent || hop.addr == 0 {
+                ensure_silent(move nodes, edges, hop.ttl, prev, flow.flow_id)
+            } else {
+                if seen.get_cloned(hop.addr) is .Some(first_ttl) {
+                    loops.push(LoopHit { flow_id: flow.flow_id, addr: hop.addr, first_ttl, second_ttl: hop.ttl })
+                } else {
+                    seen.insert(hop.addr, hop.ttl)
+                }
+                ensure_ip(move nodes, hop.addr, dest)
+            }
+            nodes = placed.0
+            let nid = placed.1
+            nodes[nid] = add_probe_stats(nodes[nid].clone(), hop, flow.flow_id)
+            let rtt = hop_avg(hop)
+            let delta = if rtt > prev_rtt { rtt - prev_rtt } else { 0 }
+            edges = add_edge(move edges, prev, nid, flow.flow_id, hop.probes.len(), delta, hop_loss(hop))
+            seq.push(nid)
+            prev = nid
+            prev_rtt = rtt
+            last_rtt = rtt
+            loss_sum += hop_loss(hop)
+            loss_n += 1
+        }
+        let loss = if loss_n == 0 { 0.0 } else { loss_sum / loss_n.to_f64() }
+        raw_paths.push(Path { id: 0, nodes: seq, flows: [flow.flow_id], latency_ns: last_rtt, loss_pct: loss, reached: flow.reached })
+    }
+
+    let branches: Vec<u64> = []
+    let merges: Vec<u64> = []
+    for n in nodes {
+        if out_degree(edges, n.id) > 1 {
+            branches.push(n.id)
+        }
+        if in_degree(edges, n.id) > 1 {
+            merges.push(n.id)
+        }
+    }
+    for e in mut edges {
+        e.branch = branches.contains(e.from)
+        e.merge = merges.contains(e.to)
+    }
+    if graph_has_cycle(edges, nodes.len()) || loops.len() > 0 {
+        for e in mut edges {
+            e.looped = true
+        }
+    }
+
+    let paths: Vec<Path> = []
+    for p in raw_paths {
+        if find_same_path(paths, p.nodes) is .Some(idx) {
+            let existing = paths[idx].clone()
+            for f in p.flows {
+                push_unique_u64(mut existing.flows, f)
+            }
+            if p.latency_ns != 0 && (existing.latency_ns == 0 || p.latency_ns < existing.latency_ns) {
+                existing.latency_ns = p.latency_ns
+            }
+            if p.loss_pct < existing.loss_pct {
+                existing.loss_pct = p.loss_pct
+            }
+            if p.reached {
+                existing.reached = true
+            }
+            paths[idx] = move existing
+        } else {
+            let added = p.clone()
+            added.id = paths.len() + 1
+            paths.push(move added)
+        }
+    }
+
+    PathGraph { nodes, edges, branches, merges, loops, paths }
+}
+
+/// Fill reverse-DNS hostnames on graph nodes. Silent nodes stay `*`.
+pub fn set_hostname(move graph: PathGraph, id: u64, name: str) -> PathGraph {
+    if id < graph.nodes.len() {
+        let n = graph.nodes[id].clone()
+        n.hostname = name.clone()
+        graph.nodes[id] = move n
+    }
+    graph
+}

@@ -1,34 +1,54 @@
 namespace btraceroute.cli
 
-test "CLI defaults match the Phase 1 spec" {
+test "CLI defaults match the Phase 2 spec" {
     let a = parse(["127.0.0.1"])?
     assert a.proto == "udp"
     assert a.first_ttl == 1
     assert a.max_ttl == 30
     assert a.probes == 3
     assert a.wait_ms == 1000
+    assert a.flows == 6
+    assert !a.mda
+    assert !a.json
     assert !a.no_dns
     assert a.target == "127.0.0.1"
 }
 
-test "CLI parses proto, TTL, probes, wait, DNS, and color flags" {
-    let a = parse(["--proto", "icmp", "--first-ttl", "2", "--max-ttl", "8", "--probes", "2", "--wait", "250", "-n", "--plain", "--no-color", "1.1.1.1"])?
+test "CLI parses proto, TTL, probes, wait, flows, MDA, DNS, JSON, and color flags" {
+    let a = parse(["--proto", "icmp", "--first-ttl", "2", "--max-ttl", "8", "--probes", "2", "--wait", "250", "--flows", "4", "--mda", "-n", "--json", "--plain", "--no-color", "1.1.1.1"])?
     assert a.proto == "icmp"
     assert a.first_ttl == 2
     assert a.max_ttl == 8
     assert a.probes == 2
     assert a.wait_ms == 250
+    assert a.flows == 4
+    assert a.mda
     assert a.no_dns
+    assert a.json
     assert a.plain
     assert a.no_color
     assert a.target == "1.1.1.1"
     let cfg = to_config(a)?
     assert cfg.proto is .Icmp
     assert cfg.wait_ns == 250_000_000
+    assert cfg.flows == 4
+    assert cfg.mda
 }
 
 test "CLI rejects an unknown protocol" {
     let a = parse(["--proto", "tcp", "127.0.0.1"])?
     let cfg = try to_config(a)
     assert cfg.is_err()
+}
+
+test "CLI rejects --flows 0" {
+    let a = parse(["--flows", "0", "127.0.0.1"])?
+    let cfg = try to_config(a)
+    assert cfg.is_err()
+}
+
+test "--flows 1 keeps a single Paris flow" {
+    let a = parse(["--flows", "1", "127.0.0.1"])?
+    let cfg = to_config(a)?
+    assert cfg.flows == 1
 }

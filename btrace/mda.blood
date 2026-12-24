@@ -1,0 +1,72 @@
+namespace btrace.mda
+
+/// MDA 95% table: probes needed to rule out `expected` equally balanced next-hops.
+/// `expected` is the paper's `n`: after seeing `k` interfaces, test `n = k + 1`.
+/// Table II of Augustin, Friedman, Teixeira: n=2 -> 6, n=3 -> 11, n=4 -> 16, n=5 -> 21.
+pub fn probes_95(expected: u64) -> u64 {
+    if expected <= 1 {
+        1
+    } else if expected == 2 {
+        6
+    } else if expected == 3 {
+        11
+    } else if expected == 4 {
+        16
+    } else if expected == 5 {
+        21
+    } else if expected == 6 {
+        27
+    } else if expected == 7 {
+        33
+    } else if expected == 8 {
+        38
+    } else if expected == 9 {
+        44
+    } else if expected == 10 {
+        51
+    } else if expected == 11 {
+        57
+    } else if expected == 12 {
+        63
+    } else if expected == 13 {
+        70
+    } else if expected == 14 {
+        76
+    } else if expected == 15 {
+        83
+    } else if expected == 16 {
+        90
+    } else {
+        96
+    }
+}
+
+/// Flows needed after discovering `k` distinct next-hops at a hop.
+/// `k = 0` (all silent) does not force extra probes. `k = 1` still needs 6 to rule out a second hop.
+pub fn needed_after(k: u64) -> u64 {
+    if k == 0 {
+        0
+    } else {
+        probes_95(k + 1)
+    }
+}
+
+/// Maximum MDA flow target across merged hops, floored at 6 when any hop replied.
+pub fn target_flows(hops: Vec<btrace.model.MergedHop>, max_flows: u64) -> u64 {
+    loop (i: u64 = 0, need: u64 = 0) {
+        if i >= hops.len() {
+            if need > max_flows { break max_flows } else { break need }
+        }
+        let hop = hops[i].clone()
+        let k = hop.responders.len()
+        let n = needed_after(k)
+        let next = if n > need { n } else { need }
+        continue(i + 1, next)
+    }
+}
+
+/// True when every hop has enough flows for the 95% MDA stopping rule.
+pub fn satisfied(hops: Vec<btrace.model.MergedHop>, flow_count: u64) -> bool {
+    let need = target_flows(hops, 96)
+    flow_count >= need
+}

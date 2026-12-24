@@ -1,0 +1,61 @@
+namespace btraceroute.render_json
+
+/// JSON document written by `--json`.
+@derive(std.Json)
+pub struct Document {
+    pub target: str
+    pub target_ip: str
+    pub src: str
+    pub proto: str
+    pub reached: bool
+    pub config: btrace.model.Config
+    pub hops: Vec<btrace.model.MergedHop>
+    pub flows: Vec<btrace.model.FlowTrace>
+    pub graph: btrace.graph.PathGraph
+}
+
+priv fn proto_text(proto: btrace.model.Proto) -> str {
+    if proto is .Icmp { "icmp" } else { "udp" }
+}
+
+/// Fill reverse-DNS names on graph nodes when lookups are enabled.
+pub fn with_dns(move result: btrace.engine.TraceResult, mut cache: btraceroute.rdns.Cache, dns: bool) -> btrace.engine.TraceResult needs { btraceroute.rdns.NameSys } {
+    loop (i: u64 = 0, g: btrace.graph.PathGraph = result.graph.clone()) {
+        if i >= g.nodes.len() {
+            result.graph = g
+            break result
+        }
+        let n = g.nodes[i].clone()
+        if n.kind is .Silent {
+            g = btrace.graph.set_hostname(move g, n.id, "*")
+        } else if n.addr != 0 {
+            let name = btraceroute.rdns.lookup(mut cache, n.addr, dns)
+            g = btrace.graph.set_hostname(move g, n.id, name)
+        }
+        continue(i + 1, move g)
+    }
+}
+
+/// Encode a trace result as pretty JSON, including the path graph.
+pub fn render(move result: btrace.engine.TraceResult, target_name: str, mut cache: btraceroute.rdns.Cache, dns: bool) -> str needs { btraceroute.rdns.NameSys } {
+    let filled = with_dns(move result, mut cache, dns)
+    let doc = Document {
+        target: target_name.clone(),
+        target_ip: btrace.model.ipv4_text(filled.target),
+        src: btrace.model.ipv4_text(filled.src),
+        proto: proto_text(filled.proto),
+        reached: filled.reached,
+        config: filled.config,
+        hops: filled.hops.clone(),
+        flows: filled.flows.clone(),
+        graph: filled.graph.clone(),
+    }
+    let text = std.json.encode_pretty(doc)
+    text.push("\n")
+    text
+}
+
+/// Decode a `--json` document for round-trip tests.
+priv fn decode(text: str) -> Document fails { std.json.Bad } {
+    std.json.decode<Document>(text)?
+}

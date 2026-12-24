@@ -7,6 +7,20 @@ pub enum EngineError {
     Io { detail: str }
 }
 
+/// Multi-flow Paris trace: per-flow sequences, merged hops, and the path graph.
+@derive(std.Json)
+pub struct TraceResult {
+    pub target: u32
+    pub target_name: str
+    pub src: u32
+    pub proto: btrace.model.Proto
+    pub config: btrace.model.Config
+    pub flows: Vec<btrace.model.FlowTrace>
+    pub hops: Vec<btrace.model.MergedHop>
+    pub reached: bool
+    pub graph: btrace.graph.PathGraph
+}
+
 priv fn from_probe(move err: btrace.probe_io.ProbeError) -> EngineError {
     match move err {
         .PermissionDenied => .PermissionDenied,
@@ -28,7 +42,7 @@ pub fn trace(dest: u32, cfg: btrace.model.Config) -> btrace.model.Trace needs { 
         if ttl > cfg.max_ttl || reached {
             break btrace.model.Trace { target: dest, proto: cfg.proto, hops, reached }
         }
-        let hop = trace_hop(dest, cfg, udp, icmp, ttl)?
+        let hop = trace_hop(dest, cfg, udp, icmp, ttl, probe_id(ttl, 0, cfg.probes))?
         let stop = hop.kind is .Destination || hop.kind is .Unreachable
         hops.push(move hop)
         if ttl == 255 {
@@ -38,26 +52,119 @@ pub fn trace(dest: u32, cfg: btrace.model.Config) -> btrace.model.Trace needs { 
     }
 }
 
-priv fn trace_hop(dest: u32, cfg: btrace.model.Config, udp: btrace.packet.UdpFlow, icmp: btrace.packet.IcmpFlow, ttl: u8) -> btrace.model.Hop needs { btrace.probe_io.ProbeIo, std.sys.Clock } fails { EngineError } {
+/// Run `cfg.flows` Paris flows, optionally expanding with MDA, and build the path graph.
+pub fn trace_flows(dest: u32, cfg: btrace.model.Config) -> TraceResult needs { btrace.probe_io.ProbeIo, std.sys.Clock } fails { EngineError } {
+    let src = btrace.probe_io.ProbeIo.source_ip()
+    let want = if cfg.flows == 0 { 1 } else { cfg.flows }
+    let flows: Vec<btrace.model.FlowTrace> = []
+    loop (fid: u64 = 0, acc: Vec<btrace.model.FlowTrace> = flows) {
+        if fid >= want {
+            break after_initial(dest, cfg, src, move acc)?
+        }
+        acc.push(trace_one(dest, cfg, src, fid)?)
+        continue(fid + 1, move acc)
+    }
+}
+
+priv fn after_initial(dest: u32, cfg: btrace.model.Config, src: u32, move flows: Vec<btrace.model.FlowTrace>) -> TraceResult needs { btrace.probe_io.ProbeIo, std.sys.Clock } fails { EngineError } {
+    if cfg.mda {
+        loop {
+            let hops = merge_hops(flows, cfg)
+            let need = btrace.mda.target_flows(hops, cfg.max_flows)
+            if flows.len() >= need || flows.len() >= cfg.max_flows {
+                break
+            }
+            flows.push(trace_one(dest, cfg, src, flows.len())?)
+            continue
+        }
+    }
+    finish_result(dest, cfg, src, move flows)
+}
+
+priv fn finish_result(dest: u32, cfg: btrace.model.Config, src: u32, move flows: Vec<btrace.model.FlowTrace>) -> TraceResult {
+    let hops = merge_hops(flows, cfg)
+    let reached = any_reached(flows)
+    let graph = btrace.graph.build(src, dest, flows)
+    TraceResult {
+        target: dest,
+        target_name: btrace.model.ipv4_text(dest),
+        src,
+        proto: cfg.proto,
+        config: cfg,
+        flows,
+        hops,
+        reached,
+        graph,
+    }
+}
+
+priv fn any_reached(flows: Vec<btrace.model.FlowTrace>) -> bool {
+    for f in flows {
+        if f.reached {
+            return true
+        }
+    }
+    false
+}
+
+priv fn trace_one(dest: u32, cfg: btrace.model.Config, src: u32, flow_id: u64) -> btrace.model.FlowTrace needs { btrace.probe_io.ProbeIo, std.sys.Clock } fails { EngineError } {
+    let key = btrace.flow.key(cfg, flow_id)
+    let udp = btrace.flow.udp(src, dest, cfg, flow_id)
+    let icmp = btrace.flow.icmp(src, dest, cfg, flow_id)
+    loop (ttl: u8 = cfg.first_ttl, hops: Vec<btrace.model.Hop> = [], reached: bool = false) {
+        if ttl > cfg.max_ttl || reached {
+            break btrace.model.FlowTrace { flow_id, src_port: key.src_port, dst_port: key.dst_port, ident: key.ident, hops, reached }
+        }
+        let hop = trace_hop_flow(dest, cfg, udp, icmp, ttl, flow_id)?
+        let stop = hop.kind is .Destination || hop.kind is .Unreachable
+        hops.push(move hop)
+        if ttl == 255 {
+            break btrace.model.FlowTrace { flow_id, src_port: key.src_port, dst_port: key.dst_port, ident: key.ident, hops, reached: stop }
+        }
+        continue(ttl + 1, move hops, stop)
+    }
+}
+
+priv fn trace_hop(dest: u32, cfg: btrace.model.Config, udp: btrace.packet.UdpFlow, icmp: btrace.packet.IcmpFlow, ttl: u8, first_id: u16) -> btrace.model.Hop needs { btrace.probe_io.ProbeIo, std.sys.Clock } fails { EngineError } {
+    let _ = first_id
     loop (idx: u64 = 0, probes: Vec<btrace.model.ProbeResult> = [], kind: btrace.model.HopKind = .Silent, addr: u32 = 0) {
         if idx >= cfg.probes {
             break btrace.model.Hop { ttl, probes, kind, addr }
         }
         let id = probe_id(ttl, idx, cfg.probes)
-        let packet = if cfg.proto is .Udp {
-            btrace.packet.udp_probe(udp, ttl, id, cfg.payload_len)
-        } else {
-            btrace.packet.icmp_probe(icmp, ttl, id, cfg.payload_len)
-        }
-        try { btrace.probe_io.ProbeIo.send_probe(ttl, packet)? } catch {
-            err => fail from_probe(err),
-        }
-        let outcome = wait_match(cfg, udp, icmp, id)?
+        let outcome = send_wait(dest, cfg, udp, icmp, ttl, id)?
         let next_kind = if outcome.replied { outcome.kind } else { kind }
         let next_addr = if outcome.replied { outcome.addr } else { addr }
         probes.push(outcome)
         continue(idx + 1, move probes, next_kind, next_addr)
     }
+}
+
+priv fn trace_hop_flow(dest: u32, cfg: btrace.model.Config, udp: btrace.packet.UdpFlow, icmp: btrace.packet.IcmpFlow, ttl: u8, flow_id: u64) -> btrace.model.Hop needs { btrace.probe_io.ProbeIo, std.sys.Clock } fails { EngineError } {
+    loop (idx: u64 = 0, probes: Vec<btrace.model.ProbeResult> = [], kind: btrace.model.HopKind = .Silent, addr: u32 = 0) {
+        if idx >= cfg.probes {
+            break btrace.model.Hop { ttl, probes, kind, addr }
+        }
+        let id = btrace.flow.probe_id(flow_id, ttl, idx, cfg.probes)
+        let outcome = send_wait(dest, cfg, udp, icmp, ttl, id)?
+        let next_kind = if outcome.replied { outcome.kind } else { kind }
+        let next_addr = if outcome.replied { outcome.addr } else { addr }
+        probes.push(outcome)
+        continue(idx + 1, move probes, next_kind, next_addr)
+    }
+}
+
+priv fn send_wait(dest: u32, cfg: btrace.model.Config, udp: btrace.packet.UdpFlow, icmp: btrace.packet.IcmpFlow, ttl: u8, id: u16) -> btrace.model.ProbeResult needs { btrace.probe_io.ProbeIo, std.sys.Clock } fails { EngineError } {
+    let _ = dest
+    let packet = if cfg.proto is .Udp {
+        btrace.packet.udp_probe(udp, ttl, id, cfg.payload_len)
+    } else {
+        btrace.packet.icmp_probe(icmp, ttl, id, cfg.payload_len)
+    }
+    try { btrace.probe_io.ProbeIo.send_probe(ttl, packet)? } catch {
+        err => fail from_probe(err),
+    }
+    wait_match(cfg, udp, icmp, id)?
 }
 
 priv fn silent_probe(id: u16) -> btrace.model.ProbeResult {
@@ -104,4 +211,118 @@ priv fn wait_match(cfg: btrace.model.Config, udp: btrace.packet.UdpFlow, icmp: b
         }
         continue
     }
+}
+
+priv fn find_responder(responders: Vec<btrace.model.Responder>, addr: u32) -> Option<u64> {
+    loop (i: u64 = 0) {
+        if i >= responders.len() {
+            break Option<u64>.None
+        }
+        if responders[i].addr == addr {
+            break .Some(i)
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn add_responder(move responders: Vec<btrace.model.Responder>, hop: btrace.model.Hop, flow_id: u64) -> Vec<btrace.model.Responder> {
+    let stats = btrace.stats.hop_stats(hop)
+    if find_responder(responders, hop.addr) is .Some(idx) {
+        let r = responders[idx].clone()
+        if !r.flows.contains(flow_id) {
+            r.flows.push(flow_id)
+        }
+        let recv = r.recv + stats.recv
+        let sent = r.sent + stats.sent
+        let sum = r.avg_ns * r.recv + stats.avg_ns * stats.recv
+        r.sent = sent
+        r.recv = recv
+        r.avg_ns = if recv == 0 { 0 } else { sum / recv }
+        if stats.recv > 0 && (r.min_ns == 0 || stats.min_ns < r.min_ns) {
+            r.min_ns = stats.min_ns
+        }
+        if stats.max_ns > r.max_ns {
+            r.max_ns = stats.max_ns
+        }
+        r.loss_pct = if sent == 0 { 0.0 } else { ((sent - recv).to_f64() * 100.0) / sent.to_f64() }
+        if hop.kind is .Destination {
+            r.kind = .Destination
+        }
+        responders[idx] = move r
+        return responders
+    }
+    responders.push(btrace.model.Responder {
+        addr: hop.addr,
+        kind: hop.kind,
+        flows: [flow_id],
+        sent: stats.sent,
+        recv: stats.recv,
+        loss_pct: stats.loss_pct,
+        min_ns: stats.min_ns,
+        avg_ns: stats.avg_ns,
+        max_ns: stats.max_ns,
+    })
+    responders
+}
+
+/// Merge per-flow hops into one row per TTL, keeping every distinct responder.
+pub fn merge_hops(flows: Vec<btrace.model.FlowTrace>, cfg: btrace.model.Config) -> Vec<btrace.model.MergedHop> {
+    let max_ttl = cfg.max_ttl
+    let out: Vec<btrace.model.MergedHop> = []
+    loop (ttl: u8 = cfg.first_ttl, acc: Vec<btrace.model.MergedHop> = out) {
+        if ttl > max_ttl {
+            break acc
+        }
+        let responders: Vec<btrace.model.Responder> = []
+        let silent_flows: Vec<u64> = []
+        let sent: u64 = 0
+        let recv: u64 = 0
+        let any = false
+        for flow in flows {
+            for hop in flow.hops {
+                if hop.ttl == ttl {
+                    any = true
+                    let stats = btrace.stats.hop_stats(hop)
+                    sent += stats.sent
+                    recv += stats.recv
+                    if hop.kind is .Silent || stats.recv == 0 {
+                        silent_flows.push(flow.flow_id)
+                    } else {
+                        responders = add_responder(move responders, hop, flow.flow_id)
+                    }
+                }
+            }
+        }
+        if !any {
+            break acc
+        }
+        let loss = if sent == 0 { 0.0 } else { ((sent - recv).to_f64() * 100.0) / sent.to_f64() }
+        acc.push(btrace.model.MergedHop {
+            ttl,
+            responders,
+            silent_flows,
+            sent,
+            recv,
+            loss_pct: loss,
+            branch: responders.len() > 1,
+        })
+        if ttl == 255 {
+            break acc
+        }
+        continue(ttl + 1, move acc)
+    }
+}
+
+/// Wrap a Phase 1 single-flow `Trace` as a `TraceResult` with a one-flow graph.
+pub fn result_from_trace(trace: btrace.model.Trace, cfg: btrace.model.Config, src: u32) -> TraceResult {
+    let key = btrace.flow.key(cfg, 0)
+    let flow = btrace.model.FlowTrace {
+        flow_id: 0,
+        src_port: key.src_port,
+        dst_port: key.dst_port,
+        ident: key.ident,
+        hops: trace.hops.clone(),
+        reached: trace.reached,
+    }
+    finish_result(trace.target, cfg, src, move [flow])
 }

@@ -1,6 +1,6 @@
 namespace btraceroute
 
-/// Program entry: parse argv, resolve the target, run one Paris trace, print text.
+/// Program entry: parse argv, resolve the target, run Paris flows, print text or JSON.
 pub fn main() -> u8 needs { std.sys.Host, std.os.Libc } {
     provide { std.os.Libc, btraceroute.rdns.NameSys } {
         try {
@@ -15,8 +15,8 @@ pub fn main() -> u8 needs { std.sys.Host, std.os.Libc } {
                     1
                 }
             },
-            btrace.model.ConfigError.BadProto | btrace.model.ConfigError.BadTtl | btrace.model.ConfigError.BadProbes => {
-                std.sys.Stdio.eprintln("btraceroute: invalid --proto, TTL, or --probes")
+            btrace.model.ConfigError.BadProto | btrace.model.ConfigError.BadTtl | btrace.model.ConfigError.BadProbes | btrace.model.ConfigError.BadFlows => {
+                std.sys.Stdio.eprintln("btraceroute: invalid --proto, TTL, --probes, or --flows")
                 1
             },
             btrace.engine.EngineError.PermissionDenied => {
@@ -56,21 +56,28 @@ fn run() -> u8 needs { std.sys.Host, std.os.Libc, btraceroute.rdns.NameSys } fai
     let dest = resolve_target(args.target)?
     let cfg = btraceroute.cli.to_config(args)?
     let state = btrace.probe_io.open_live_shared(dest, cfg.proto)?
-    let trace = provide { btrace.probe_io.ProbeIo.Live(dest, move state) } {
-        btrace.engine.trace(dest, cfg)?
+    let result = provide { btrace.probe_io.ProbeIo.Live(dest, move state) } {
+        btrace.engine.trace_flows(dest, cfg)?
     }
+    result.target_name = args.target.clone()
     let cache = btraceroute.rdns.Cache.new()
-    let color = btraceroute.style.color_enabled(args)
-    let view = if args.no_dns {
-        if color { btraceroute.render_text.View.Color } else { btraceroute.render_text.View.Plain }
-    } else if color {
-        btraceroute.render_text.View.ColorDns
+    if args.json {
+        let text = btraceroute.render_json.render(move result, args.target, mut cache, !args.no_dns)
+        std.sys.Stdio.write_out(text)?
+        0
     } else {
-        btraceroute.render_text.View.PlainDns
+        let color = btraceroute.style.color_enabled(args)
+        let view = if args.no_dns {
+            if color { btraceroute.render_text.View.Color } else { btraceroute.render_text.View.Plain }
+        } else if color {
+            btraceroute.render_text.View.ColorDns
+        } else {
+            btraceroute.render_text.View.PlainDns
+        }
+        let text = btraceroute.render_text.render_result(result, args.target, mut cache, view)
+        std.sys.Stdio.write_out(text)?
+        0
     }
-    let text = btraceroute.render_text.render(trace, args.target, mut cache, view)
-    std.sys.Stdio.write_out(text)?
-    0
 }
 
 fn resolve_target(host: str) -> u32 needs { std.sys.Dns } fails { std.sys.DnsError, std.Malformed } {
