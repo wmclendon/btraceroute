@@ -55,7 +55,7 @@ test "IPv4 decode rejects short and non-IPv4 buffers" {
 }
 
 test "Paris UDP probes keep the 5-tuple and checksum across TTL and probe IDs" {
-    let flow = udp_flow(0x0a000001, 0x08080808, 0xc001, 33434)
+    let flow = udp_flow(btrace.model.ipv4(0x0a000001), btrace.model.ipv4(0x08080808), 0xc001, 33434)
     let a = udp_probe(flow, 1, 1, 16)
     let b = udp_probe(flow, 2, 2, 16)
     let c = udp_probe(flow, 8, 17, 16)
@@ -74,7 +74,7 @@ test "Paris UDP probes keep the 5-tuple and checksum across TTL and probe IDs" {
 }
 
 test "Paris ICMP probes keep type, code, ident, and checksum across sequence numbers" {
-    let flow = icmp_flow(0x0a000001, 0x01010101, 0xbeef)
+    let flow = icmp_flow(btrace.model.ipv4(0x0a000001), btrace.model.ipv4(0x01010101), 0xbeef)
     let a = icmp_probe(flow, 1, 1, 16)
     let b = icmp_probe(flow, 4, 9, 16)
     assert icmp_flow_invariant(a, b)
@@ -89,15 +89,72 @@ test "Paris ICMP probes keep type, code, ident, and checksum across sequence num
 }
 
 test "UDP and ICMP headers decode from encoded probes" {
-    let flow = udp_flow(0x7f000001, 0x7f000001, 40000, 33434)
+    let flow = udp_flow(btrace.model.ipv4(0x7f000001), btrace.model.ipv4(0x7f000001), 40000, 33434)
     let pkt = udp_probe(flow, 3, 5, 16)
     let udp = decode_udp(pkt, IPV4_MIN_HDR)?
     assert udp.src_port == 40000
     assert udp.dst_port == 33434
     assert udp.len == 24
-    let iflow = icmp_flow(0x7f000001, 0x7f000001, 7)
+    let iflow = icmp_flow(btrace.model.ipv4(0x7f000001), btrace.model.ipv4(0x7f000001), 7)
     let ipkt = icmp_probe(iflow, 3, 5, 16)
     let echo = decode_icmp_echo(ipkt, IPV4_MIN_HDR)?
     assert echo.ident == 7
     assert echo.seq == 5
+}
+
+priv fn v6_src() -> btrace.model.Ip {
+    btrace.model.parse_ip("2001:db8::2") ?? btrace.model.unspecified()
+}
+
+priv fn v6_dst() -> btrace.model.Ip {
+    btrace.model.parse_ip("2001:db8::1") ?? btrace.model.unspecified()
+}
+
+test "IPv6 encode then decode round-trips" {
+    let hdr = Ipv6 {
+        version: 6,
+        traffic: 0,
+        flow: 0,
+        payload_len: 24,
+        next_header: PROTO_UDP,
+        hop_limit: 8,
+        src: v6_src(),
+        dst: v6_dst(),
+    }
+    let bytes = encode_ipv6(hdr)
+    let got = decode_ipv6(bytes)?
+    assert got.version == 6
+    assert got.hop_limit == 8
+    assert got.next_header == PROTO_UDP
+    assert got.src == v6_src()
+    assert got.dst == v6_dst()
+}
+
+test "Paris IPv6 UDP probes keep the 5-tuple and checksum across hop limits" {
+    let flow = udp_flow(v6_src(), v6_dst(), 0xc001, 33434)
+    let a = udp_probe(flow, 1, 1, 16)
+    let b = udp_probe(flow, 4, 9, 16)
+    assert udp_flow_invariant(a, b)
+    let ua = decode_udp(a, IPV6_HDR)?
+    let ub = decode_udp(b, IPV6_HDR)?
+    assert ua.checksum == flow.checksum
+    assert ub.checksum == flow.checksum
+    assert ua.checksum != 0
+    let ia = decode_ipv6(a)?
+    let ib = decode_ipv6(b)?
+    assert ia.hop_limit == 1
+    assert ib.hop_limit == 4
+}
+
+test "Paris ICMPv6 probes keep type, ident, and checksum across sequence numbers" {
+    let flow = icmp_flow(v6_src(), v6_dst(), 0xbeef)
+    let a = icmp_probe(flow, 1, 1, 16)
+    let b = icmp_probe(flow, 3, 7, 16)
+    assert icmp_flow_invariant(a, b)
+    let ia = decode_icmp_echo(a, IPV6_HDR)?
+    let ib = decode_icmp_echo(b, IPV6_HDR)?
+    assert ia.checksum == flow.checksum
+    assert ib.checksum == flow.checksum
+    assert ia.type_ == 128
+    assert ib.seq == 7
 }

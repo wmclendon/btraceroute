@@ -3,24 +3,24 @@ namespace btraceroute.render_text
 priv fn sample_trace() -> btrace.model.Trace {
     let hops: Vec<btrace.model.Hop> = []
     let p0: Vec<btrace.model.ProbeResult> = []
-    p0.push(btrace.model.ProbeResult { probe_idx: 1, replied: true, addr: 0x0a000001, rtt_ns: 1_200_000, kind: .TimeExceeded, code: 0 })
-    p0.push(btrace.model.ProbeResult { probe_idx: 2, replied: true, addr: 0x0a000001, rtt_ns: 1_400_000, kind: .TimeExceeded, code: 0 })
-    p0.push(btrace.model.ProbeResult { probe_idx: 3, replied: true, addr: 0x0a000001, rtt_ns: 1_300_000, kind: .TimeExceeded, code: 0 })
-    hops.push(btrace.model.Hop { ttl: 1, probes: p0, kind: .TimeExceeded, addr: 0x0a000001 })
+    p0.push(btrace.model.ProbeResult { probe_idx: 1, replied: true, addr: btrace.model.ipv4(0x0a000001), rtt_ns: 1_200_000, kind: .TimeExceeded, code: 0 })
+    p0.push(btrace.model.ProbeResult { probe_idx: 2, replied: true, addr: btrace.model.ipv4(0x0a000001), rtt_ns: 1_400_000, kind: .TimeExceeded, code: 0 })
+    p0.push(btrace.model.ProbeResult { probe_idx: 3, replied: true, addr: btrace.model.ipv4(0x0a000001), rtt_ns: 1_300_000, kind: .TimeExceeded, code: 0 })
+    hops.push(btrace.model.Hop { ttl: 1, probes: p0, kind: .TimeExceeded, addr: btrace.model.ipv4(0x0a000001) })
     hops.push(btrace.model.silent_hop(2, 3))
     let p2: Vec<btrace.model.ProbeResult> = []
-    p2.push(btrace.model.ProbeResult { probe_idx: 7, replied: true, addr: 0x08080808, rtt_ns: 12_000_000, kind: .Destination, code: 3 })
-    p2.push(btrace.model.ProbeResult { probe_idx: 8, replied: true, addr: 0x08080808, rtt_ns: 12_500_000, kind: .Destination, code: 3 })
-    p2.push(btrace.model.ProbeResult { probe_idx: 9, replied: true, addr: 0x08080808, rtt_ns: 11_800_000, kind: .Destination, code: 3 })
-    hops.push(btrace.model.Hop { ttl: 3, probes: p2, kind: .Destination, addr: 0x08080808 })
-    btrace.model.Trace { target: 0x08080808, proto: .Udp, hops, reached: true }
+    p2.push(btrace.model.ProbeResult { probe_idx: 7, replied: true, addr: btrace.model.ipv4(0x08080808), rtt_ns: 12_000_000, kind: .Destination, code: 3 })
+    p2.push(btrace.model.ProbeResult { probe_idx: 8, replied: true, addr: btrace.model.ipv4(0x08080808), rtt_ns: 12_500_000, kind: .Destination, code: 3 })
+    p2.push(btrace.model.ProbeResult { probe_idx: 9, replied: true, addr: btrace.model.ipv4(0x08080808), rtt_ns: 11_800_000, kind: .Destination, code: 3 })
+    hops.push(btrace.model.Hop { ttl: 3, probes: p2, kind: .Destination, addr: btrace.model.ipv4(0x08080808) })
+    btrace.model.Trace { target: btrace.model.ipv4(0x08080808), proto: .Udp, hops, reached: true }
 }
 
-priv fn hop(ttl: u8, addr: u32, kind: btrace.model.HopKind) -> btrace.probe_io.ScriptHop {
+priv fn hop(ttl: u8, addr: btrace.model.Ip, kind: btrace.model.HopKind) -> btrace.probe_io.ScriptHop {
     btrace.probe_io.ScriptHop { ttl, addr, rtt_ns: 1_000_000, kind, code: 0, drop_mask: 0 }
 }
 
-priv fn flow_hop(ttl: u8, flow_id: u64, addr: u32, kind: btrace.model.HopKind) -> btrace.probe_io.ScriptHop {
+priv fn flow_hop(ttl: u8, flow_id: u64, addr: btrace.model.Ip, kind: btrace.model.HopKind) -> btrace.probe_io.ScriptHop {
     btrace.probe_io.ScriptHop { ttl, addr, rtt_ns: 2_000_000, kind, code: 0, drop_mask: 0, flow_id, any_flow: false }
 }
 
@@ -60,19 +60,19 @@ test "privilege error formatting names the platform remedy" {
 
 test "merged hop table and path breakdown annotate a two-way ECMP diamond" {
     let hops: Vec<btrace.probe_io.ScriptHop> = []
-    hops.push(hop(1, 0x0a000001, .TimeExceeded))
-    hops.push(flow_hop(2, 0, 0x0a000101, .TimeExceeded))
-    hops.push(flow_hop(2, 1, 0x0a000201, .TimeExceeded))
-    hops.push(hop(3, 0x0a000301, .TimeExceeded))
-    hops.push(hop(4, 0x0a000401, .Destination))
-    let topo = btrace.probe_io.Topology { src: 0x0a000002, hops }
+    hops.push(hop(1, btrace.model.ipv4(0x0a000001), .TimeExceeded))
+    hops.push(flow_hop(2, 0, btrace.model.ipv4(0x0a000101), .TimeExceeded))
+    hops.push(flow_hop(2, 1, btrace.model.ipv4(0x0a000201), .TimeExceeded))
+    hops.push(hop(3, btrace.model.ipv4(0x0a000301), .TimeExceeded))
+    hops.push(hop(4, btrace.model.ipv4(0x0a000401), .Destination))
+    let topo = btrace.probe_io.Topology { src: btrace.model.ipv4(0x0a000002), hops }
     let cfg = btrace.model.Config.default()
     cfg.flows = 2
     cfg.max_ttl = 6
     cfg.probes = 1
     cfg.wait_ns = 1_000_000
-    provide { std.sys.Clock.Live, btrace.probe_io.ProbeIo.Fake(btrace.probe_io.fake_shared(topo, .Udp, 0x0a000401)), btraceroute.rdns.NameSys } {
-        let result = btrace.engine.trace_flows(0x0a000401, cfg)?
+    provide { std.sys.Clock.Live, btrace.probe_io.ProbeIo.Fake(btrace.probe_io.fake_shared(topo, .Udp, btrace.model.ipv4(0x0a000401))), btraceroute.rdns.NameSys } {
+        let result = btrace.engine.trace_flows(btrace.model.ipv4(0x0a000401), cfg)?
         let cache = btraceroute.rdns.Cache.new()
         let text = render_result(result, "diamond.test", mut cache, .Plain)
         assert text.contains("2 flows")

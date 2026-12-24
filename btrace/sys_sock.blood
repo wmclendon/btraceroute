@@ -12,11 +12,35 @@ pub const IPPROTO_RAW: i32 = 255
 /// IPv4 socket option level.
 pub const IPPROTO_IP: i32 = 0
 
+/// UDP protocol number.
+pub const IPPROTO_UDP: i32 = 17
+
+/// IPv6 socket option level.
+pub const IPPROTO_IPV6: i32 = 41
+
+/// ICMPv6 protocol number.
+pub const IPPROTO_ICMPV6: i32 = 58
+
 /// `EPERM`.
 pub const EPERM: i32 = 1
 
 /// `EACCES`.
 pub const EACCES: i32 = 13
+
+/// Platform `AF_INET6`.
+pub fn af_inet6() -> i32 {
+    if std.os.target() is .MacOs { 30 } else { 10 }
+}
+
+/// Platform `IPV6_UNICAST_HOPS`.
+pub fn ipv6_unicast_hops() -> i32 {
+    if std.os.target() is .MacOs { 4 } else { 16 }
+}
+
+/// Platform `sockaddr_in6` length.
+pub fn sockaddr_in6_len() -> u32 {
+    28
+}
 
 /// Platform `IP_TTL` socket option.
 pub fn ip_ttl() -> i32 {

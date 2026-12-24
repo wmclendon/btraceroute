@@ -3,8 +3,8 @@ namespace btraceroute.rdns
 test "reverse DNS cache returns the dotted IP when lookups are disabled" {
     provide { NameSys } {
         let cache = Cache.new()
-        assert lookup(mut cache, 0x7f000001, false) == "127.0.0.1"
-        assert lookup(mut cache, 0x7f000001, false) == "127.0.0.1"
+        assert lookup(mut cache, btrace.model.ipv4(0x7f000001), false) == "127.0.0.1"
+        assert lookup(mut cache, btrace.model.ipv4(0x7f000001), false) == "127.0.0.1"
         assert cache.names.len() == 0
     }
 }
@@ -12,11 +12,19 @@ test "reverse DNS cache returns the dotted IP when lookups are disabled" {
 test "reverse DNS cache stores a successful or fallback name" {
     provide { NameSys } {
         let cache = Cache.new()
-        let first = lookup(mut cache, 0x7f000001, true)
+        let first = lookup(mut cache, btrace.model.ipv4(0x7f000001), true)
         assert first.len() > 0
         assert cache.names.len() == 1
-        let second = lookup(mut cache, 0x7f000001, true)
+        let second = lookup(mut cache, btrace.model.ipv4(0x7f000001), true)
         assert second == first
         assert cache.names.len() == 1
+    }
+}
+
+test "reverse DNS cache returns IPv6 text when lookups are disabled" {
+    provide { NameSys } {
+        let cache = Cache.new()
+        let ip = btrace.model.parse_ip("2001:db8::1")?
+        assert lookup(mut cache, ip, false) == "2001:db8::1"
     }
 }

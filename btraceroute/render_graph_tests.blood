@@ -1,0 +1,144 @@
+namespace btraceroute.render_graph
+
+priv fn hop(ttl: u8, addr: btrace.model.Ip, kind: btrace.model.HopKind) -> btrace.probe_io.ScriptHop {
+    btrace.probe_io.ScriptHop { ttl, addr, rtt_ns: 1_000_000, kind, code: 0, drop_mask: 0 }
+}
+
+priv fn flow_hop(ttl: u8, flow_id: u64, addr: btrace.model.Ip, kind: btrace.model.HopKind) -> btrace.probe_io.ScriptHop {
+    btrace.probe_io.ScriptHop { ttl, addr, rtt_ns: 2_000_000, kind, code: 0, drop_mask: 0, flow_id, any_flow: false }
+}
+
+priv fn v6(text: str) -> btrace.model.Ip {
+    btrace.model.parse_ip(text) ?? btrace.model.unspecified()
+}
+
+test "IPv4 ECMP diamond graph renders branches, merge, and destination" {
+    let hops: Vec<btrace.probe_io.ScriptHop> = []
+    hops.push(hop(1, btrace.model.ipv4(0x0a000001), .TimeExceeded))
+    hops.push(flow_hop(2, 0, btrace.model.ipv4(0x0a000101), .TimeExceeded))
+    hops.push(flow_hop(2, 1, btrace.model.ipv4(0x0a000201), .TimeExceeded))
+    hops.push(hop(3, btrace.model.ipv4(0x0a000301), .TimeExceeded))
+    hops.push(hop(4, btrace.model.ipv4(0x0a000401), .Destination))
+    let topo = btrace.probe_io.Topology { src: btrace.model.ipv4(0x0a000002), hops }
+    let cfg = btrace.model.Config.default()
+    cfg.flows = 2
+    cfg.max_ttl = 6
+    cfg.probes = 1
+    cfg.wait_ns = 1_000_000
+    provide { std.sys.Clock.Live, btrace.probe_io.ProbeIo.Fake(btrace.probe_io.fake_shared(topo, .Udp, btrace.model.ipv4(0x0a000401))), btraceroute.rdns.NameSys } {
+        let result = btrace.engine.trace_flows(btrace.model.ipv4(0x0a000401), cfg)?
+        let cache = btraceroute.rdns.Cache.new()
+        let text = render(result.graph, "diamond.test", mut cache, Options { ascii: false, color: false, width: 100, dns: false })
+        assert text.contains("btraceroute")
+        assert text.contains("10.0.1.1")
+        assert text.contains("10.0.2.1")
+        assert text.contains("dest")
+        assert text.contains("branch")
+        assert text.contains("merge")
+        assert text.contains("legend:")
+        assert text.contains("│") || text.contains("─")
+        assert !text.contains("\u{1b}[")
+    }
+}
+
+test "IPv6 ECMP diamond graph keeps long addresses readable" {
+    let hops: Vec<btrace.probe_io.ScriptHop> = []
+    hops.push(hop(1, v6("2001:db8:1::1"), .TimeExceeded))
+    hops.push(flow_hop(2, 0, v6("2001:db8:2::1"), .TimeExceeded))
+    hops.push(flow_hop(2, 1, v6("2001:db8:3::1"), .TimeExceeded))
+    hops.push(hop(3, v6("2001:db8:9::1"), .Destination))
+    let topo = btrace.probe_io.Topology { src: v6("2001:db8:1::2"), hops }
+    let cfg = btrace.model.Config.default()
+    cfg.flows = 2
+    cfg.max_ttl = 6
+    cfg.probes = 1
+    cfg.wait_ns = 1_000_000
+    provide { std.sys.Clock.Live, btrace.probe_io.ProbeIo.Fake(btrace.probe_io.fake_shared(topo, .Udp, v6("2001:db8:9::1"))), btraceroute.rdns.NameSys } {
+        let result = btrace.engine.trace_flows(v6("2001:db8:9::1"), cfg)?
+        let cache = btraceroute.rdns.Cache.new()
+        let text = render(result.graph, "v6.diamond", mut cache, Options { ascii: false, color: false, width: 120, dns: false })
+        assert text.contains("2001:db8:2::1")
+        assert text.contains("2001:db8:3::1")
+        assert text.contains("dest")
+        assert text.contains("legend:")
+    }
+}
+
+test "ASCII mode uses plus, dash, and pipe glyphs" {
+    let hops: Vec<btrace.probe_io.ScriptHop> = []
+    hops.push(hop(1, btrace.model.ipv4(0x0a000001), .TimeExceeded))
+    hops.push(hop(2, btrace.model.ipv4(0x0a000401), .Destination))
+    let topo = btrace.probe_io.Topology { src: btrace.model.ipv4(0x0a000002), hops }
+    let cfg = btrace.model.Config.default()
+    cfg.flows = 1
+    cfg.max_ttl = 4
+    cfg.probes = 1
+    cfg.wait_ns = 1_000_000
+    provide { std.sys.Clock.Live, btrace.probe_io.ProbeIo.Fake(btrace.probe_io.fake_shared(topo, .Udp, btrace.model.ipv4(0x0a000401))), btraceroute.rdns.NameSys } {
+        let result = btrace.engine.trace_flows(btrace.model.ipv4(0x0a000401), cfg)?
+        let cache = btraceroute.rdns.Cache.new()
+        let text = render(result.graph, "ascii.test", mut cache, Options { ascii: true, color: false, width: 80, dns: false })
+        assert text.contains("|")
+        assert text.contains("ascii")
+        assert !text.contains("│")
+        assert !text.contains("─")
+    }
+}
+
+test "color mode emits Blood-motif ANSI accents" {
+    let hops: Vec<btrace.probe_io.ScriptHop> = []
+    hops.push(hop(1, btrace.model.ipv4(0x08080808), .Destination))
+    let topo = btrace.probe_io.Topology { src: btrace.model.ipv4(0x0a000002), hops }
+    let cfg = btrace.model.Config.default()
+    cfg.flows = 1
+    cfg.max_ttl = 2
+    cfg.probes = 1
+    cfg.wait_ns = 1_000_000
+    provide { std.sys.Clock.Live, btrace.probe_io.ProbeIo.Fake(btrace.probe_io.fake_shared(topo, .Udp, btrace.model.ipv4(0x08080808))), btraceroute.rdns.NameSys } {
+        let result = btrace.engine.trace_flows(btrace.model.ipv4(0x08080808), cfg)?
+        let cache = btraceroute.rdns.Cache.new()
+        let text = render(result.graph, "color.test", mut cache, Options { ascii: false, color: true, width: 80, dns: false })
+        assert text.contains("\u{1b}[38;2;255;122;24m")
+        assert text.contains("dest")
+    }
+}
+
+test "narrow terminals clip host labels and mark the layout" {
+    let hops: Vec<btrace.probe_io.ScriptHop> = []
+    hops.push(hop(1, v6("2001:db8:ffff:ffff:ffff:ffff:ffff:1"), .Destination))
+    let topo = btrace.probe_io.Topology { src: v6("2001:db8::2"), hops }
+    let cfg = btrace.model.Config.default()
+    cfg.flows = 1
+    cfg.max_ttl = 2
+    cfg.probes = 1
+    cfg.wait_ns = 1_000_000
+    provide { std.sys.Clock.Live, btrace.probe_io.ProbeIo.Fake(btrace.probe_io.fake_shared(topo, .Udp, v6("2001:db8:ffff:ffff:ffff:ffff:ffff:1"))), btraceroute.rdns.NameSys } {
+        let result = btrace.engine.trace_flows(v6("2001:db8:ffff:ffff:ffff:ffff:ffff:1"), cfg)?
+        let cache = btraceroute.rdns.Cache.new()
+        let text = render(result.graph, "narrow.test", mut cache, Options { ascii: true, color: false, width: 60, dns: false })
+        assert text.contains("narrow")
+        assert text.contains("dest")
+    }
+}
+
+test "silent hops and routing loops are labeled" {
+    let hops: Vec<btrace.probe_io.ScriptHop> = []
+    hops.push(hop(1, btrace.model.ipv4(0x0a000001), .TimeExceeded))
+    hops.push(flow_hop(2, 0, btrace.model.ipv4(0x0a000101), .TimeExceeded))
+    hops.push(flow_hop(2, 1, btrace.model.unspecified(), .Silent))
+    hops.push(hop(3, btrace.model.ipv4(0x0a000001), .TimeExceeded))
+    hops.push(hop(4, btrace.model.ipv4(0x08080808), .Destination))
+    let topo = btrace.probe_io.Topology { src: btrace.model.ipv4(0x0a000010), hops }
+    let cfg = btrace.model.Config.default()
+    cfg.flows = 2
+    cfg.max_ttl = 6
+    cfg.probes = 1
+    cfg.wait_ns = 1_000_000
+    provide { std.sys.Clock.Live, btrace.probe_io.ProbeIo.Fake(btrace.probe_io.fake_shared(topo, .Udp, btrace.model.ipv4(0x08080808))), btraceroute.rdns.NameSys } {
+        let result = btrace.engine.trace_flows(btrace.model.ipv4(0x08080808), cfg)?
+        let cache = btraceroute.rdns.Cache.new()
+        let text = render(result.graph, "loop.test", mut cache, Options.default())
+        assert text.contains("silent") || text.contains("*")
+        assert text.contains("loop")
+    }
+}

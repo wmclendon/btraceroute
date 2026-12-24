@@ -4,7 +4,7 @@ extern service btraceroute.rdns.NameSys {
     fn getnameinfo(addr: std.os.SockAddrIn, addrlen: u32, @ptr mut host: [u8], hostlen: u32, @ptr mut serv: [u8], servlen: u32, flags: i32) -> i32 = "getnameinfo";
 }
 
-/// Reverse-DNS cache keyed by dotted IPv4 text.
+/// Reverse-DNS cache keyed by IP text.
 pub struct Cache {
     pub names: Map<str, str>
 }
@@ -14,9 +14,9 @@ pub fn Cache.new() -> Cache {
     Cache { names: Map.new() }
 }
 
-/// Look up `addr`, returning the hostname or the dotted IP on failure.
-pub fn lookup(mut cache: Cache, addr: u32, enabled: bool) -> str needs { btraceroute.rdns.NameSys } {
-    let ip = btrace.model.ipv4_text(addr)
+/// Look up `addr`, returning the hostname or the IP text on failure.
+pub fn lookup(mut cache: Cache, addr: btrace.model.Ip, enabled: bool) -> str needs { btraceroute.rdns.NameSys } {
+    let ip = btrace.model.ip_text(addr)
     if !enabled {
         return ip
     }
@@ -28,13 +28,20 @@ pub fn lookup(mut cache: Cache, addr: u32, enabled: bool) -> str needs { btracer
     name
 }
 
-priv fn reverse(addr: u32) -> Option<str> needs { btraceroute.rdns.NameSys } {
-    let octets = std.sys.Ipv4Addr.octets(std.sys.Ipv4Addr.from_bits(addr))
-    let net = octets[0].to_u32() | (octets[1].to_u32() << 8) | (octets[2].to_u32() << 16) | (octets[3].to_u32() << 24)
-    let sa = std.os.sockaddr_in(0, net)
+priv fn reverse(addr: btrace.model.Ip) -> Option<str> needs { btraceroute.rdns.NameSys } {
+    let sa = if btrace.model.is_v6(addr) {
+        std.os.sockaddr_in6(0, btrace.model.ipv6_bytes(addr), 0)
+    } else {
+        let bits = btrace.model.ipv4_bits(addr)
+        let a = std.sys.Ipv4Addr.from_bits(bits)
+        let octets = std.sys.Ipv4Addr.octets(a)
+        let net = octets[0].to_u32() | (octets[1].to_u32() << 8) | (octets[2].to_u32() << 16) | (octets[3].to_u32() << 24)
+        std.os.sockaddr_in(0, net)
+    }
     let host: [u8; 256] = [0; 256]
     let serv: [u8; 32] = [0; 32]
-    let rc = btraceroute.rdns.NameSys.getnameinfo(sa, 16, mut host, 256, mut serv, 32, btrace.sys_sock.ni_namereqd())
+    let alen = if btrace.model.is_v6(addr) { btrace.sys_sock.sockaddr_in6_len() } else { 16 }
+    let rc = btraceroute.rdns.NameSys.getnameinfo(sa, alen, mut host, 256, mut serv, 32, btrace.sys_sock.ni_namereqd())
     if rc != 0 {
         return .None
     }

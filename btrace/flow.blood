@@ -22,13 +22,13 @@ pub fn key(cfg: btrace.model.Config, flow_id: u64) -> FlowKey {
 }
 
 /// Paris UDP flow for `flow_id`, with a constant checksum for that 5-tuple.
-pub fn udp(src: u32, dest: u32, cfg: btrace.model.Config, flow_id: u64) -> btrace.packet.UdpFlow {
+pub fn udp(src: btrace.model.Ip, dest: btrace.model.Ip, cfg: btrace.model.Config, flow_id: u64) -> btrace.packet.UdpFlow {
     let k = key(cfg, flow_id)
     btrace.packet.udp_flow(src, dest, k.src_port, k.dst_port)
 }
 
 /// Paris ICMP Echo flow for `flow_id`, with a constant checksum for that identifier.
-pub fn icmp(src: u32, dest: u32, cfg: btrace.model.Config, flow_id: u64) -> btrace.packet.IcmpFlow {
+pub fn icmp(src: btrace.model.Ip, dest: btrace.model.Ip, cfg: btrace.model.Config, flow_id: u64) -> btrace.packet.IcmpFlow {
     let k = key(cfg, flow_id)
     btrace.packet.icmp_flow(src, dest, k.ident)
 }

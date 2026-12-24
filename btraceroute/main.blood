@@ -1,6 +1,6 @@
 namespace btraceroute
 
-/// Program entry: parse argv, resolve the target, run Paris flows, print text or JSON.
+/// Program entry: parse argv, resolve the target, run Paris flows, print text, JSON, or the live graph.
 pub fn main() -> u8 needs { std.sys.Host, std.os.Libc } {
     provide { std.os.Libc, btraceroute.rdns.NameSys } {
         try {
@@ -15,8 +15,8 @@ pub fn main() -> u8 needs { std.sys.Host, std.os.Libc } {
                     1
                 }
             },
-            btrace.model.ConfigError.BadProto | btrace.model.ConfigError.BadTtl | btrace.model.ConfigError.BadProbes | btrace.model.ConfigError.BadFlows => {
-                std.sys.Stdio.eprintln("btraceroute: invalid --proto, TTL, --probes, or --flows")
+            btrace.model.ConfigError.BadProto | btrace.model.ConfigError.BadTtl | btrace.model.ConfigError.BadProbes | btrace.model.ConfigError.BadFlows | btrace.model.ConfigError.BadFamily => {
+                std.sys.Stdio.eprintln("btraceroute: invalid --proto, TTL, --probes, --flows, or address family")
                 1
             },
             btrace.engine.EngineError.PermissionDenied => {
@@ -53,18 +53,28 @@ pub fn main() -> u8 needs { std.sys.Host, std.os.Libc } {
 
 fn run() -> u8 needs { std.sys.Host, std.os.Libc, btraceroute.rdns.NameSys } fails { cli.Usage, btrace.model.ConfigError, btrace.engine.EngineError, btrace.probe_io.ProbeError, std.sys.DnsError, std.sys.IoError, std.Malformed } {
     let args = btraceroute.cli.parse(std.os.args())?
-    let dest = resolve_target(args.target)?
     let cfg = btraceroute.cli.to_config(args)?
-    let state = btrace.probe_io.open_live_shared(dest, cfg.proto)?
-    let result = provide { btrace.probe_io.ProbeIo.Live(dest, move state) } {
-        btrace.engine.trace_flows(dest, cfg)?
+    let dest = resolve_target(args.target, cfg.family)?
+    let live = wants_live(args)
+    let outcome = if live {
+        run_live(args, dest, cfg)?
+    } else {
+        let state = btrace.probe_io.open_live_shared(dest, cfg.proto)?
+        let traced = provide { btrace.probe_io.ProbeIo.Live(dest, move state) } {
+            btrace.engine.trace_flows(dest, cfg)?
+        }
+        LiveOutcome { result: traced, stopped: false }
     }
+    let result = outcome.result
+    let stopped = outcome.stopped
     result.target_name = args.target.clone()
     let cache = btraceroute.rdns.Cache.new()
     if args.json {
         let text = btraceroute.render_json.render(move result, args.target, mut cache, !args.no_dns)
         std.sys.Stdio.write_out(text)?
         0
+    } else if live {
+        if stopped { 130 } else { 0 }
     } else {
         let color = btraceroute.style.color_enabled(args)
         let view = if args.no_dns {
@@ -80,15 +90,87 @@ fn run() -> u8 needs { std.sys.Host, std.os.Libc, btraceroute.rdns.NameSys } fai
     }
 }
 
-fn resolve_target(host: str) -> u32 needs { std.sys.Dns } fails { std.sys.DnsError, std.Malformed } {
-    let parsed = try { std.sys.Ipv4Addr.parse(host)? } catch {
-        std.Malformed { .. } => {
-            let found = std.sys.Dns.resolve(host)?
-            if found.len() == 0 {
-                fail std.sys.DnsError.NotFound(host.clone())
-            }
-            std.sys.Ipv4Addr.parse(found[0])?
+struct LiveOutcome {
+    result: btrace.engine.TraceResult
+    stopped: bool
+}
+
+priv fn run_live(args: btraceroute.cli.Args, dest: btrace.model.Ip, cfg: btrace.model.Config) -> LiveOutcome needs { std.sys.Host, std.os.Libc, btraceroute.rdns.NameSys } fails { btrace.engine.EngineError, btrace.probe_io.ProbeError, std.sys.IoError } {
+    let watcher = btraceroute.live.open_watch()?
+    let state = try {
+        btrace.probe_io.open_live_shared(dest, cfg.proto)?
+    } catch {
+        btrace.probe_io.ProbeError.PermissionDenied => {
+            std.sys.Signals.close(move watcher) ?? ()
+            fail btrace.probe_io.ProbeError.PermissionDenied
+        },
+        btrace.probe_io.ProbeError.Io { detail } => {
+            std.sys.Signals.close(move watcher) ?? ()
+            fail btrace.probe_io.ProbeError.Io { detail }
         },
     }
-    std.sys.Ipv4Addr.bits(parsed)
+    let screen = btraceroute.live.screen_shared(args.clone(), dest)
+    let traced = try {
+        provide { btrace.probe_io.ProbeIo.Live(dest, move state), btraceroute.live.Screen.Live(screen, move watcher) } {
+            btrace.engine.trace_flows_live(dest, cfg)?
+        }
+    } catch {
+        btrace.engine.EngineError.PermissionDenied => {
+            btraceroute.live.finish(move screen)
+            fail btrace.engine.EngineError.PermissionDenied
+        },
+        btrace.engine.EngineError.Io { detail } => {
+            btraceroute.live.finish(move screen)
+            fail btrace.engine.EngineError.Io { detail }
+        },
+    }
+    let stopped = btraceroute.live.aborted(screen)
+    btraceroute.live.finish(move screen)
+    LiveOutcome { result: traced, stopped }
+}
+
+priv fn wants_live(args: btraceroute.cli.Args) -> bool needs { std.sys.Tty, std.os.Libc } {
+    if args.json || args.text || args.plain {
+        return false
+    }
+    btraceroute.live.stdout_is_tty()
+}
+
+fn resolve_target(host: str, family: btrace.model.Family) -> btrace.model.Ip needs { std.sys.Dns } fails { std.sys.DnsError, std.Malformed } {
+    let literal = try { btrace.model.parse_ip(host)? } catch {
+        std.Malformed { .. } => {
+            return resolve_dns(host, family)?
+        },
+    }
+    if family is .V4 && btrace.model.is_v6(literal) {
+        fail std.Malformed { at: 0 }
+    }
+    if family is .V6 && !btrace.model.is_v6(literal) {
+        fail std.Malformed { at: 0 }
+    }
+    literal
+}
+
+priv fn resolve_dns(host: str, family: btrace.model.Family) -> btrace.model.Ip needs { std.sys.Dns } fails { std.sys.DnsError, std.Malformed } {
+    let found = std.sys.Dns.resolve(host)?
+    if found.len() == 0 {
+        fail std.sys.DnsError.NotFound(host.clone())
+    }
+    loop (i: u64 = 0) {
+        if i >= found.len() {
+            fail std.sys.DnsError.NotFound(host.clone())
+        }
+        let ip = btrace.model.parse_ip(found[i])?
+        let ok = if family is .V4 {
+            !btrace.model.is_v6(ip)
+        } else if family is .V6 {
+            btrace.model.is_v6(ip)
+        } else {
+            true
+        }
+        if ok {
+            break ip
+        }
+        continue(i + 1)
+    }
 }

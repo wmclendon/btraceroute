@@ -28,7 +28,7 @@ pub fn with_dns(move result: btrace.engine.TraceResult, mut cache: btraceroute.r
         let n = g.nodes[i].clone()
         if n.kind is .Silent {
             g = btrace.graph.set_hostname(move g, n.id, "*")
-        } else if n.addr != 0 {
+        } else if !btrace.model.is_unspecified(n.addr) {
             let name = btraceroute.rdns.lookup(mut cache, n.addr, dns)
             g = btrace.graph.set_hostname(move g, n.id, name)
         }
@@ -41,8 +41,8 @@ pub fn render(move result: btrace.engine.TraceResult, target_name: str, mut cach
     let filled = with_dns(move result, mut cache, dns)
     let doc = Document {
         target: target_name.clone(),
-        target_ip: btrace.model.ipv4_text(filled.target),
-        src: btrace.model.ipv4_text(filled.src),
+        target_ip: btrace.model.ip_text(filled.target),
+        src: btrace.model.ip_text(filled.src),
         proto: proto_text(filled.proto),
         reached: filled.reached,
         config: filled.config,

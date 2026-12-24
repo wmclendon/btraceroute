@@ -1,31 +1,31 @@
 namespace btrace.engine
 
-priv fn hop(ttl: u8, addr: u32, rtt_ns: u64, kind: btrace.model.HopKind) -> btrace.probe_io.ScriptHop {
+priv fn hop(ttl: u8, addr: btrace.model.Ip, rtt_ns: u64, kind: btrace.model.HopKind) -> btrace.probe_io.ScriptHop {
     btrace.probe_io.ScriptHop { ttl, addr, rtt_ns, kind, code: 0, drop_mask: 0, flow_id: 0, any_flow: true }
 }
 
-priv fn flow_hop(ttl: u8, flow_id: u64, addr: u32, rtt_ns: u64, kind: btrace.model.HopKind) -> btrace.probe_io.ScriptHop {
+priv fn flow_hop(ttl: u8, flow_id: u64, addr: btrace.model.Ip, rtt_ns: u64, kind: btrace.model.HopKind) -> btrace.probe_io.ScriptHop {
     btrace.probe_io.ScriptHop { ttl, addr, rtt_ns, kind, code: 0, drop_mask: 0, flow_id, any_flow: false }
 }
 
 priv fn diamond_topo() -> btrace.probe_io.Topology {
     let hops: Vec<btrace.probe_io.ScriptHop> = []
-    hops.push(hop(1, 0x0a000001, 1_000_000, .TimeExceeded))
-    hops.push(flow_hop(2, 0, 0x0a000101, 2_000_000, .TimeExceeded))
-    hops.push(flow_hop(2, 1, 0x0a000201, 2_200_000, .TimeExceeded))
-    hops.push(flow_hop(2, 2, 0x0a000101, 2_100_000, .TimeExceeded))
-    hops.push(flow_hop(2, 3, 0x0a000201, 2_300_000, .TimeExceeded))
-    hops.push(flow_hop(2, 4, 0x0a000101, 2_050_000, .TimeExceeded))
-    hops.push(flow_hop(2, 5, 0x0a000201, 2_250_000, .TimeExceeded))
-    hops.push(flow_hop(3, 0, 0x0a000102, 3_000_000, .TimeExceeded))
-    hops.push(flow_hop(3, 1, 0x0a000202, 3_200_000, .TimeExceeded))
-    hops.push(flow_hop(3, 2, 0x0a000102, 3_100_000, .TimeExceeded))
-    hops.push(flow_hop(3, 3, 0x0a000202, 3_300_000, .TimeExceeded))
-    hops.push(flow_hop(3, 4, 0x0a000102, 3_050_000, .TimeExceeded))
-    hops.push(flow_hop(3, 5, 0x0a000202, 3_250_000, .TimeExceeded))
-    hops.push(hop(4, 0x0a000301, 4_000_000, .TimeExceeded))
-    hops.push(hop(5, 0x0a000401, 5_000_000, .Destination))
-    btrace.probe_io.Topology { src: 0x0a000002, hops }
+    hops.push(hop(1, btrace.model.ipv4(0x0a000001), 1_000_000, .TimeExceeded))
+    hops.push(flow_hop(2, 0, btrace.model.ipv4(0x0a000101), 2_000_000, .TimeExceeded))
+    hops.push(flow_hop(2, 1, btrace.model.ipv4(0x0a000201), 2_200_000, .TimeExceeded))
+    hops.push(flow_hop(2, 2, btrace.model.ipv4(0x0a000101), 2_100_000, .TimeExceeded))
+    hops.push(flow_hop(2, 3, btrace.model.ipv4(0x0a000201), 2_300_000, .TimeExceeded))
+    hops.push(flow_hop(2, 4, btrace.model.ipv4(0x0a000101), 2_050_000, .TimeExceeded))
+    hops.push(flow_hop(2, 5, btrace.model.ipv4(0x0a000201), 2_250_000, .TimeExceeded))
+    hops.push(flow_hop(3, 0, btrace.model.ipv4(0x0a000102), 3_000_000, .TimeExceeded))
+    hops.push(flow_hop(3, 1, btrace.model.ipv4(0x0a000202), 3_200_000, .TimeExceeded))
+    hops.push(flow_hop(3, 2, btrace.model.ipv4(0x0a000102), 3_100_000, .TimeExceeded))
+    hops.push(flow_hop(3, 3, btrace.model.ipv4(0x0a000202), 3_300_000, .TimeExceeded))
+    hops.push(flow_hop(3, 4, btrace.model.ipv4(0x0a000102), 3_050_000, .TimeExceeded))
+    hops.push(flow_hop(3, 5, btrace.model.ipv4(0x0a000202), 3_250_000, .TimeExceeded))
+    hops.push(hop(4, btrace.model.ipv4(0x0a000301), 4_000_000, .TimeExceeded))
+    hops.push(hop(5, btrace.model.ipv4(0x0a000401), 5_000_000, .Destination))
+    btrace.probe_io.Topology { src: btrace.model.ipv4(0x0a000002), hops }
 }
 
 priv fn diamond_cfg(flows: u64) -> btrace.model.Config {
@@ -43,10 +43,10 @@ priv fn count_cross_edges(graph: btrace.graph.PathGraph) -> u64 {
     for e in graph.edges {
         let from = graph.nodes[e.from].clone()
         let to = graph.nodes[e.to].clone()
-        let left = from.addr == 0x0a000101 || from.addr == 0x0a000102
-        let right = to.addr == 0x0a000201 || to.addr == 0x0a000202
-        let right_from = from.addr == 0x0a000201 || from.addr == 0x0a000202
-        let left_to = to.addr == 0x0a000101 || to.addr == 0x0a000102
+        let left = from.addr == btrace.model.ipv4(0x0a000101) || from.addr == btrace.model.ipv4(0x0a000102)
+        let right = to.addr == btrace.model.ipv4(0x0a000201) || to.addr == btrace.model.ipv4(0x0a000202)
+        let right_from = from.addr == btrace.model.ipv4(0x0a000201) || from.addr == btrace.model.ipv4(0x0a000202)
+        let left_to = to.addr == btrace.model.ipv4(0x0a000101) || to.addr == btrace.model.ipv4(0x0a000102)
         if (left && right) || (right_from && left_to) {
             n += 1
         }
@@ -56,23 +56,23 @@ priv fn count_cross_edges(graph: btrace.graph.PathGraph) -> u64 {
 
 priv fn mda_diamond_topo() -> btrace.probe_io.Topology {
     let hops: Vec<btrace.probe_io.ScriptHop> = []
-    hops.push(hop(1, 0x0a000001, 1_000_000, .TimeExceeded))
+    hops.push(hop(1, btrace.model.ipv4(0x0a000001), 1_000_000, .TimeExceeded))
     loop (fid: u64 = 0, acc: Vec<btrace.probe_io.ScriptHop> = hops) {
         if fid >= 16 {
-            acc.push(hop(4, 0x0a000301, 4_000_000, .TimeExceeded))
-            acc.push(hop(5, 0x0a000401, 5_000_000, .Destination))
-            break btrace.probe_io.Topology { src: 0x0a000002, hops: acc }
+            acc.push(hop(4, btrace.model.ipv4(0x0a000301), 4_000_000, .TimeExceeded))
+            acc.push(hop(5, btrace.model.ipv4(0x0a000401), 5_000_000, .Destination))
+            break btrace.probe_io.Topology { src: btrace.model.ipv4(0x0a000002), hops: acc }
         }
         let left = fid % 2 == 0
-        acc.push(flow_hop(2, fid, if left { 0x0a000101 } else { 0x0a000201 }, 2_000_000, .TimeExceeded))
-        acc.push(flow_hop(3, fid, if left { 0x0a000102 } else { 0x0a000202 }, 3_000_000, .TimeExceeded))
+        acc.push(flow_hop(2, fid, if left { btrace.model.ipv4(0x0a000101) } else { btrace.model.ipv4(0x0a000201) }, 2_000_000, .TimeExceeded))
+        acc.push(flow_hop(3, fid, if left { btrace.model.ipv4(0x0a000102) } else { btrace.model.ipv4(0x0a000202) }, 3_000_000, .TimeExceeded))
         continue(fid + 1, move acc)
     }
 }
 
 test "Paris multi-flow diamond discovers two paths with no false cross-edges" {
-    provide { std.sys.Clock.Live, btrace.probe_io.ProbeIo.Fake(btrace.probe_io.fake_shared(diamond_topo(), .Udp, 0x0a000401)) } {
-        let result = trace_flows(0x0a000401, diamond_cfg(6))?
+    provide { std.sys.Clock.Live, btrace.probe_io.ProbeIo.Fake(btrace.probe_io.fake_shared(diamond_topo(), .Udp, btrace.model.ipv4(0x0a000401))) } {
+        let result = trace_flows(btrace.model.ipv4(0x0a000401), diamond_cfg(6))?
         assert result.reached
         assert result.flows.len() == 6
         assert result.hops.len() == 5
@@ -87,27 +87,27 @@ test "Paris multi-flow diamond discovers two paths with no false cross-edges" {
 }
 
 test "--flows 1 preserves a single path through the diamond" {
-    provide { std.sys.Clock.Live, btrace.probe_io.ProbeIo.Fake(btrace.probe_io.fake_shared(diamond_topo(), .Udp, 0x0a000401)) } {
-        let result = trace_flows(0x0a000401, diamond_cfg(1))?
+    provide { std.sys.Clock.Live, btrace.probe_io.ProbeIo.Fake(btrace.probe_io.fake_shared(diamond_topo(), .Udp, btrace.model.ipv4(0x0a000401))) } {
+        let result = trace_flows(btrace.model.ipv4(0x0a000401), diamond_cfg(1))?
         assert result.flows.len() == 1
         assert result.graph.paths.len() == 1
         assert result.hops[1].responders.len() == 1
-        assert result.hops[1].responders[0].addr == 0x0a000101
+        assert result.hops[1].responders[0].addr == btrace.model.ipv4(0x0a000101)
     }
 }
 
 test "routing loop is flagged when a flow sees the same IP at two TTLs" {
     let hops: Vec<btrace.probe_io.ScriptHop> = []
-    hops.push(hop(1, 0x0a000001, 1_000_000, .TimeExceeded))
-    hops.push(hop(2, 0x0a000002, 2_000_000, .TimeExceeded))
-    hops.push(hop(3, 0x0a000001, 3_000_000, .TimeExceeded))
-    hops.push(hop(4, 0x08080808, 4_000_000, .Destination))
-    let topo = btrace.probe_io.Topology { src: 0x0a000010, hops }
+    hops.push(hop(1, btrace.model.ipv4(0x0a000001), 1_000_000, .TimeExceeded))
+    hops.push(hop(2, btrace.model.ipv4(0x0a000002), 2_000_000, .TimeExceeded))
+    hops.push(hop(3, btrace.model.ipv4(0x0a000001), 3_000_000, .TimeExceeded))
+    hops.push(hop(4, btrace.model.ipv4(0x08080808), 4_000_000, .Destination))
+    let topo = btrace.probe_io.Topology { src: btrace.model.ipv4(0x0a000010), hops }
     let cfg = diamond_cfg(2)
-    provide { std.sys.Clock.Live, btrace.probe_io.ProbeIo.Fake(btrace.probe_io.fake_shared(topo, .Udp, 0x08080808)) } {
-        let result = trace_flows(0x08080808, cfg)?
+    provide { std.sys.Clock.Live, btrace.probe_io.ProbeIo.Fake(btrace.probe_io.fake_shared(topo, .Udp, btrace.model.ipv4(0x08080808))) } {
+        let result = trace_flows(btrace.model.ipv4(0x08080808), cfg)?
         assert result.graph.loops.len() >= 1
-        assert result.graph.loops[0].addr == 0x0a000001
+        assert result.graph.loops[0].addr == btrace.model.ipv4(0x0a000001)
         assert result.graph.loops[0].first_ttl == 1
         assert result.graph.loops[0].second_ttl == 3
     }
@@ -115,15 +115,15 @@ test "routing loop is flagged when a flow sees the same IP at two TTLs" {
 
 test "silent hop on one ECMP branch does not collapse the sibling branch" {
     let hops: Vec<btrace.probe_io.ScriptHop> = []
-    hops.push(hop(1, 0x0a000001, 1_000_000, .TimeExceeded))
-    hops.push(flow_hop(2, 0, 0x0a000101, 2_000_000, .TimeExceeded))
-    hops.push(flow_hop(2, 1, 0, 0, .Silent))
-    hops.push(flow_hop(3, 0, 0x0a000102, 3_000_000, .TimeExceeded))
-    hops.push(flow_hop(3, 1, 0x0a000202, 3_200_000, .TimeExceeded))
-    hops.push(hop(4, 0x0a000401, 4_000_000, .Destination))
-    let topo = btrace.probe_io.Topology { src: 0x0a000002, hops }
-    provide { std.sys.Clock.Live, btrace.probe_io.ProbeIo.Fake(btrace.probe_io.fake_shared(topo, .Udp, 0x0a000401)) } {
-        let result = trace_flows(0x0a000401, diamond_cfg(2))?
+    hops.push(hop(1, btrace.model.ipv4(0x0a000001), 1_000_000, .TimeExceeded))
+    hops.push(flow_hop(2, 0, btrace.model.ipv4(0x0a000101), 2_000_000, .TimeExceeded))
+    hops.push(flow_hop(2, 1, btrace.model.unspecified(), 0, .Silent))
+    hops.push(flow_hop(3, 0, btrace.model.ipv4(0x0a000102), 3_000_000, .TimeExceeded))
+    hops.push(flow_hop(3, 1, btrace.model.ipv4(0x0a000202), 3_200_000, .TimeExceeded))
+    hops.push(hop(4, btrace.model.ipv4(0x0a000401), 4_000_000, .Destination))
+    let topo = btrace.probe_io.Topology { src: btrace.model.ipv4(0x0a000002), hops }
+    provide { std.sys.Clock.Live, btrace.probe_io.ProbeIo.Fake(btrace.probe_io.fake_shared(topo, .Udp, btrace.model.ipv4(0x0a000401))) } {
+        let result = trace_flows(btrace.model.ipv4(0x0a000401), diamond_cfg(2))?
         assert result.graph.paths.len() == 2
         let silent_nodes: u64 = 0
         for n in result.graph.nodes {
@@ -133,27 +133,64 @@ test "silent hop on one ECMP branch does not collapse the sibling branch" {
         }
         assert silent_nodes == 1
         assert result.hops[1].responders.len() == 1
-        assert result.hops[1].responders[0].addr == 0x0a000101
+        assert result.hops[1].responders[0].addr == btrace.model.ipv4(0x0a000101)
         assert result.hops[2].responders.len() == 2
     }
 }
 
 test "MDA expands a two-way diamond from 2 flows to 11" {
-    provide { std.sys.Clock.Live, btrace.probe_io.ProbeIo.Fake(btrace.probe_io.fake_shared(mda_diamond_topo(), .Udp, 0x0a000401)) } {
+    provide { std.sys.Clock.Live, btrace.probe_io.ProbeIo.Fake(btrace.probe_io.fake_shared(mda_diamond_topo(), .Udp, btrace.model.ipv4(0x0a000401))) } {
         let cfg = diamond_cfg(2)
         cfg.mda = true
-        let result = trace_flows(0x0a000401, cfg)?
+        let result = trace_flows(btrace.model.ipv4(0x0a000401), cfg)?
         assert result.flows.len() == 11
         assert result.graph.paths.len() == 2
         assert result.hops[1].responders.len() == 2
     }
 }
 
-test "ICMP multi-flow diamond still separates the two branches" {
-    provide { std.sys.Clock.Live, btrace.probe_io.ProbeIo.Fake(btrace.probe_io.fake_shared(diamond_topo(), .Icmp, 0x0a000401)) } {
+priv fn v6(text: str) -> btrace.model.Ip {
+    btrace.model.parse_ip(text) ?? btrace.model.unspecified()
+}
+
+priv fn diamond_topo_v6() -> btrace.probe_io.Topology {
+    let hops: Vec<btrace.probe_io.ScriptHop> = []
+    hops.push(hop(1, v6("2001:db8:1::1"), 1_000_000, .TimeExceeded))
+    hops.push(flow_hop(2, 0, v6("2001:db8:2::1"), 2_000_000, .TimeExceeded))
+    hops.push(flow_hop(2, 1, v6("2001:db8:3::1"), 2_200_000, .TimeExceeded))
+    hops.push(flow_hop(2, 2, v6("2001:db8:2::1"), 2_100_000, .TimeExceeded))
+    hops.push(flow_hop(2, 3, v6("2001:db8:3::1"), 2_300_000, .TimeExceeded))
+    hops.push(hop(3, v6("2001:db8:4::1"), 3_000_000, .TimeExceeded))
+    hops.push(hop(4, v6("2001:db8:9::1"), 4_000_000, .Destination))
+    btrace.probe_io.Topology { src: v6("2001:db8:1::2"), hops }
+}
+
+test "IPv6 Paris multi-flow diamond discovers two paths" {
+    provide { std.sys.Clock.Live, btrace.probe_io.ProbeIo.Fake(btrace.probe_io.fake_shared(diamond_topo_v6(), .Udp, v6("2001:db8:9::1"))) } {
+        let result = trace_flows(v6("2001:db8:9::1"), diamond_cfg(4))?
+        assert result.reached
+        assert result.graph.paths.len() == 2
+        assert result.hops[1].responders.len() == 2
+        assert result.graph.branches.len() >= 1
+        assert result.graph.merges.len() >= 1
+    }
+}
+
+test "IPv6 ICMP multi-flow diamond still separates the two branches" {
+    provide { std.sys.Clock.Live, btrace.probe_io.ProbeIo.Fake(btrace.probe_io.fake_shared(diamond_topo_v6(), .Icmp, v6("2001:db8:9::1"))) } {
         let cfg = diamond_cfg(4)
         cfg.proto = .Icmp
-        let result = trace_flows(0x0a000401, cfg)?
+        let result = trace_flows(v6("2001:db8:9::1"), cfg)?
+        assert result.reached
+        assert result.graph.paths.len() == 2
+    }
+}
+
+test "ICMP multi-flow diamond still separates the two branches" {
+    provide { std.sys.Clock.Live, btrace.probe_io.ProbeIo.Fake(btrace.probe_io.fake_shared(diamond_topo(), .Icmp, btrace.model.ipv4(0x0a000401))) } {
+        let cfg = diamond_cfg(4)
+        cfg.proto = .Icmp
+        let result = trace_flows(btrace.model.ipv4(0x0a000401), cfg)?
         assert result.reached
         assert result.graph.paths.len() == 2
         assert count_cross_edges(result.graph) == 0

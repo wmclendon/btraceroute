@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.1.0-alpha.3 — 2026-12-24
+
+Phase 3 dual-stack IPv6 support and the live-updating Blood-motif terminal graph.
+
+- Dual-stack `Ip` model with RFC 5952 IPv6 parse and canonical text across packets, ICMP, the engine, the path graph, reverse DNS, text, JSON, and the live graph.
+- `-4` / `--ipv4` and `-6` / `--ipv6`. With neither flag, a literal address selects its family and a hostname uses DNS resolution.
+- Paris UDP and ICMPv6 Echo probes over IPv6, including the IPv6 pseudo-header checksum and constant per-flow checksums.
+- ICMPv6 Time Exceeded, Destination Unreachable, and Echo Reply parsing. Linux and macOS raw `AF_INET6` sockets deliver the ICMPv6 header without an outer IPv6 header.
+- Linux and macOS `AF_INET6`, `IPPROTO_ICMPV6`, `IPV6_UNICAST_HOPS`, and `sockaddr_in6` constants, plus `getnameinfo` for IPv6 reverse DNS.
+- On a TTY, the default view is a live-updating layered path graph with Blood-motif color, ECMP branch/merge callouts, silent hops, and routing loops. `--text` / `--plain` keep the hop table. Non-TTY stdout falls back to text unless `--json` is passed.
+- `--ascii` and automatic narrow-terminal fallback below 80 columns.
+- Rootless tests cover IPv6 parse/format, IPv6 Paris checksum invariance, ICMPv6 quote matching, an IPv6 Fake ECMP diamond, and graph snapshots for Unicode, ASCII, color, narrow, silent, and loop layouts.
+- `lab/ecmp-netns-v6.sh` builds a Linux IPv6 ECMP diamond. `scripts/package.sh` writes a host tarball and SHA-256 sidecar.
+
 ## 0.1.0-alpha.2 — 2026-12-24
 
 Phase 2 multi-flow ECMP discovery, path DAG, and JSON output.

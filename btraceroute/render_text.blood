@@ -22,7 +22,7 @@ priv fn render(trace: btrace.model.Trace, target_name: str, mut cache: btracerou
     let cfg = btrace.model.Config.default()
     cfg.flows = 1
     cfg.proto = trace.proto
-    let result = btrace.engine.result_from_trace(trace, cfg, 0)
+    let result = btrace.engine.result_from_trace(trace, cfg, btrace.model.unspecified())
     render_result(result, target_name, mut cache, view)
 }
 
@@ -34,7 +34,7 @@ pub fn render_result(result: btrace.engine.TraceResult, target_name: str, mut ca
     out.push(" to ")
     out.push(target_name)
     out.push(" (")
-    out.push(btrace.model.ipv4_text(result.target))
+    out.push(btrace.model.ip_text(result.target))
     out.push("), ")
     out.push(if result.proto is .Icmp { "ICMP Echo" } else { "UDP" })
     out.push(", ")
@@ -77,7 +77,7 @@ priv fn render_silent_row(ttl: u8, loss_pct: f64, view: View) -> str {
     ttl_text.push_u64(ttl.to_u64())
     line.push(pad_left(ttl_text, 3))
     line.push("  ")
-    line.push(btraceroute.style.paint(color, btraceroute.style.ASH, pad_right("*", 40)))
+    line.push(btraceroute.style.paint(color, btraceroute.style.ASH, pad_right("*", 48)))
     line.push("  ")
     line.push(btraceroute.style.paint(color, btraceroute.style.CRIMSON, pad_left(btrace.stats.loss_text(loss_pct), 6)))
     line.push("  ")
@@ -97,10 +97,10 @@ priv fn render_responder(ttl: u8, r: btrace.model.Responder, branch: bool, first
         line.push("   ")
     }
     line.push("  ")
-    let ip = btrace.model.ipv4_text(r.addr)
+    let ip = btrace.model.ip_text(r.addr)
     let name = btraceroute.rdns.lookup(mut cache, r.addr, view_dns(view))
     let host = host_label(name, ip)
-    line.push(btraceroute.style.paint(color, btraceroute.style.BONE, pad_right(host, 40)))
+    line.push(btraceroute.style.paint(color, btraceroute.style.BONE, pad_right(host, 48)))
     line.push("  ")
     let loss = btrace.stats.loss_text(r.loss_pct)
     let loss_color = if r.recv == 0 || r.loss_pct > 0.0 { btraceroute.style.CRIMSON } else { btraceroute.style.ASH }
@@ -206,7 +206,7 @@ priv fn render_paths(result: btrace.engine.TraceResult, mut cache: btraceroute.r
             out.push("flow ")
             out.push_u64(hit.flow_id)
             out.push(" ")
-            out.push(btrace.model.ipv4_text(hit.addr))
+            out.push(btrace.model.ip_text(hit.addr))
             out.push(" ttl ")
             out.push_u64(hit.first_ttl.to_u64())
             out.push("->")
@@ -235,7 +235,7 @@ priv fn path_text(graph: btrace.graph.PathGraph, path: btrace.graph.Path, mut ca
             } else if n.kind is .Source {
                 out.push("src")
             } else {
-                let ip = btrace.model.ipv4_text(n.addr)
+                let ip = btrace.model.ip_text(n.addr)
                 let name = btraceroute.rdns.lookup(mut cache, n.addr, view_dns(view))
                 out.push(if name == ip { ip } else { name })
             }
@@ -258,8 +258,8 @@ priv fn node_list(graph: btrace.graph.PathGraph, ids: Vec<u64>, mut cache: btrac
             let n = graph.nodes[id].clone()
             if n.kind is .Silent {
                 out.push("*")
-            } else if n.addr != 0 {
-                let ip = btrace.model.ipv4_text(n.addr)
+            } else if !btrace.model.is_unspecified(n.addr) {
+                let ip = btrace.model.ip_text(n.addr)
                 let name = btraceroute.rdns.lookup(mut cache, n.addr, view_dns(view))
                 out.push(if name == ip { ip } else { name })
             }
