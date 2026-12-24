@@ -96,6 +96,14 @@ Color follows `std.sys.ColorMode`: `--no-color`, `--plain`, a non-empty `NO_COLO
 
 ## Example output
 
+Inline blood-drop graph for an IPv4 ECMP diamond, including a 50%-loss hop and a 100%-loss silent hop:
+
+![IPv4 ECMP diamond with a 100%-loss silent hop](docs/images/ecmp-ipv4-blood-drops.png)
+
+The same layout on IPv6, with reverse DNS hostnames beside the addresses:
+
+![IPv6 ECMP diamond with reverse DNS](docs/images/ecmp-ipv6-blood-drops.png)
+
 Text table (`--text` or non-TTY):
 
 ```
@@ -168,6 +176,7 @@ A hop that never answers prints `*`. When several responders appear at one TTL, 
 - `lab/ecmp-netns.sh` — Linux network-namespace IPv4 ECMP diamond
 - `lab/ecmp-netns-v6.sh` — Linux network-namespace IPv6 ECMP diamond
 - `scripts/package.sh` — host tarball and SHA-256 sidecar
+- `docs/images/` — rendered ECMP blood-drop examples
 
 OS differences (`IP_TTL` / `IPV6_UNICAST_HOPS`, `IP_HDRINCL`, `AF_INET6`, `sockaddr_in6`, Darwin host-order `ip_len`/`ip_off` under `IP_HDRINCL`) live in `btrace/sys_sock.blood` and are selected with `std.os.target()`.
 
