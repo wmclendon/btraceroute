@@ -1,6 +1,6 @@
 # btraceroute
 
-Paris traceroute in Blood. Dual-stack IPv4 and IPv6, multi-flow ECMP discovery, UDP, ICMP Echo, and TCP SYN probes, a path DAG, and a live Blood-motif visualization. Ghostty, Kitty, and WezTerm get inline PNG blood-drop graphs; older terminals fall back to a rich Unicode graph. `--text` / `--plain` keep the merged hop table, and `--json` writes the same document for both families.
+Paris traceroute in Blood. Dual-stack IPv4 and IPv6, multi-flow ECMP discovery, UDP, ICMP Echo, and TCP SYN probes, a path DAG, and a live Blood-motif visualization. Ghostty, Kitty, and WezTerm get inline PNG blood-drop graphs with a moving artery pulse; older terminals fall back to a rich Unicode graph. `--text` / `--plain` keep the merged hop table, and `--json` writes the same document for both families. `--snapshot` writes PNG or SVG, and `--export-gif` writes a looping blood-drop animation.
 
 Pinned toolchain: **Blood 0.0.22**. Supported hosts: **Linux** and **macOS**.
 
@@ -59,6 +59,8 @@ If the process cannot open a raw socket, `btraceroute` prints the platform remed
 ./bin/btraceroute --ascii --flows 6 2001:db8::1
 ./bin/btraceroute --graphics kitty 1.1.1.1
 ./bin/btraceroute --snapshot trace.png -n 1.1.1.1
+./bin/btraceroute --snapshot trace.svg --text -n 1.1.1.1
+./bin/btraceroute --export-gif trace.gif --gif-speed 1.0 --text -n 1.1.1.1
 ```
 
 | Flag | Default | Meaning |
@@ -79,10 +81,13 @@ If the process cannot open a raw socket, `btraceroute` prints the platform remed
 | `--json` | off | Write machine-readable JSON, including the path graph |
 | `--ascii` | off | Draw the live graph with ASCII `+`, `-`, and `\|` |
 | `--graphics` | `auto` | Inline graphics: `auto`, `kitty`, `iterm2`, `unicode`, or `ascii` |
-| `--snapshot` | off | Write the blood-drop PNG graph to `FILE` |
+| `--snapshot` | off | Write the blood-drop graph to `FILE` (`.svg` selects SVG, otherwise PNG) |
+| `--export-gif` | off | Write a looping animated blood-drop GIF to `FILE.gif` |
+| `--gif-speed` | `1.0` | GIF playback speed. `2.0` is twice as fast; must be `> 0` |
+| `--no-pulse` | off | Hide the moving artery pulse in live redraws and GIF frames |
 | `--no-color` | auto | Disable ANSI color |
 | `--color` | auto | Force ANSI color |
-| `--version` | | Print `0.1.0-alpha.5` |
+| `--version` | | Print `0.1.0-alpha.6` |
 | `--help` | | Print usage |
 
 When neither `-4` nor `-6` is passed, a literal address selects its family and a hostname uses the first matching `std.sys.Dns.resolve` result.
@@ -95,7 +100,9 @@ TCP intermediate hops still answer with ICMP or ICMPv6 Time Exceeded quoting the
 
 On a TTY, the default view is the live-updating path graph. `--graphics auto` uses the Kitty graphics protocol when `TERM_PROGRAM` is `ghostty` or `WezTerm`, when `GHOSTTY_RESOURCES_DIR` or `KITTY_WINDOW_ID` is set, or when `TERM` contains `kitty` or `ghostty`. Inside `tmux`, auto mode stays on the Unicode fallback unless `--graphics kitty` is passed. `TERM_PROGRAM=iTerm.app` selects the iTerm2 inline image protocol. Terminal.app, plain SSH, and other terminals use the rich Unicode graph: fill-level gauges `● ◕ ◑ ◔ ○` and rounded connectors with latency and loss. `--text` and `--plain` write the hop table. Piped or redirected stdout falls back to the text table unless `--json` is passed. Terminals narrower than 80 columns switch the live graph to ASCII and clip long host labels.
 
-`--snapshot FILE.png` writes the anti-aliased blood-drop PNG in any mode, including non-TTY runs. Each node is a teardrop whose crimson fill is `1 - loss`: 0% loss is a full drop, 50% is half-filled, and 100% or a silent `*` hop is an empty outline. Edges are curved arteries labeled with latency and loss.
+`--snapshot FILE` writes the anti-aliased blood-drop graph in any mode, including non-TTY runs. A `.svg` suffix writes a standalone SVG; any other suffix writes PNG. Each node is a teardrop whose crimson fill is `1 - loss`: 0% loss is a full drop, 50% is half-filled, and 100% or a silent `*` hop is an empty outline. Edges are curved arteries labeled with latency and loss.
+
+In live mode, each active artery carries a glowing pulse bead that slides from parent to child while probes are in flight. `--no-pulse` turns the bead off. The completed frame is drawn without the bead. `--export-gif FILE.gif` records the same blood-drop canvas as hops appear, including off-screen `--text` / `--json` runs, and writes a looping GIF89a. `--gif-speed` scales frame delays.
 
 Color follows `std.sys.ColorMode`: `--no-color`, `--plain`, a non-empty `NO_COLOR`, `TERM=dumb`, or a non-TTY stdout all fall back to plain output. `--color` forces the Blood-motif palette: crimson, scarlet, ember, bone, and ash.
 
@@ -177,7 +184,7 @@ A hop that never answers prints `*`. When several responders appear at one TTL, 
 ## Layout
 
 - `btrace/` — dual-stack packet encode/decode, Paris checksums, multi-flow identifiers, MDA stopping rule, ICMP/ICMPv6 quote matching, TCP SYN encode and reply matching, platform socket constants, live and fake probe I/O, single-flow and multi-flow engines, path DAG
-- `btraceroute/` — CLI, reverse DNS, text renderer, JSON renderer, Unicode graph renderer, pixel blood-drop renderer, Kitty/iTerm2 transport, live TTY redraw
+- `btraceroute/` — CLI, reverse DNS, text renderer, JSON renderer, Unicode graph renderer, pixel blood-drop renderer, SVG snapshot renderer, animated GIF encoder, Kitty/iTerm2 transport, live TTY redraw
 - `lab/ecmp-netns.sh` — Linux network-namespace IPv4 ECMP diamond
 - `lab/ecmp-netns-v6.sh` — Linux network-namespace IPv6 ECMP diamond
 - `scripts/package.sh` — host tarball and SHA-256 sidecar

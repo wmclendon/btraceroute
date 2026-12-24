@@ -8,11 +8,12 @@ pub struct Options {
     pub width: u64
     pub dns: bool
     pub proto_label: str = ""
+    pub pulse_phase: Option<f64> = .None
 }
 
 /// Default graph options for an 80-column Unicode terminal.
 pub fn Options.default() -> Options {
-    Options { ascii: false, color: false, width: 80, dns: false, proto_label: "" }
+    Options { ascii: false, color: false, width: 80, dns: false, proto_label: "", pulse_phase: .None }
 }
 
 priv struct Glyphs {
@@ -290,13 +291,47 @@ priv fn connector_label(graph: btrace.graph.PathGraph, from_ids: Vec<u64>, to_id
     }
 }
 
+priv fn pulse_mark(opt: Options) -> str {
+    if opt.pulse_phase is .None {
+        return ""
+    }
+    if !opt.color {
+        return ""
+    }
+    let phase = opt.pulse_phase ?? 0.0
+    let slot = (phase * 3.0).to_u64()
+    let mark = if opt.ascii { "*" } else { "◆" }
+    let painted = btraceroute.style.paint(opt.color, btraceroute.style.SCARLET, mark)
+    if slot == 0 {
+        let s = painted
+        s.push(" ")
+        s
+    } else if slot == 1 {
+        let s = " "
+        s.push(painted)
+        s
+    } else {
+        let s = "  "
+        s.push(painted)
+        s
+    }
+}
+
 priv fn connector(graph: btrace.graph.PathGraph, from_ids: Vec<u64>, to_ids: Vec<u64>, opt: Options) -> str {
     let g = glyphs(opt.ascii)
     let line = "   "
+    let pulse = pulse_mark(opt)
     if to_ids.len() <= 1 && from_ids.len() <= 1 {
-        line.push(g.v)
+        if pulse.len() > 0 {
+            line.push(pulse)
+        } else {
+            line.push(g.v)
+        }
         line.push(connector_label(graph, from_ids, to_ids))
         return line
+    }
+    if pulse.len() > 0 {
+        line.push(pulse)
     }
     if to_ids.len() > 1 {
         line.push(g.tee_d)

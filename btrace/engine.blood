@@ -25,6 +25,7 @@ pub struct TraceResult {
 pub service TraceProgress {
     fn hop_done(move result: TraceResult);
     fn cancelled() -> bool;
+    fn tick();
 }
 
 /// No-op progress sink used by batch traces and tests.
@@ -36,6 +37,8 @@ pub layer TraceProgress.Ignore: TraceProgress {
     }
     fn cancelled() -> bool {
         false
+    }
+    fn tick() {
     }
 }
 
@@ -69,21 +72,23 @@ priv fn is_unreach(incoming: btrace.icmp.Incoming, dest: btrace.model.Ip) -> boo
 
 /// Run a single-flow Paris UDP or ICMP trace.
 pub fn trace(dest: btrace.model.Ip, cfg: btrace.model.Config) -> btrace.model.Trace needs { btrace.probe_io.ProbeIo, std.sys.Clock } fails { EngineError } {
-    let src = btrace.probe_io.ProbeIo.source_ip()
-    let udp = btrace.packet.udp_flow(src, dest, cfg.src_port, cfg.dst_port)
-    let icmp = btrace.packet.icmp_flow(src, dest, cfg.ident)
-    let tcp = btrace.packet.tcp_flow(src, dest, cfg.src_port, cfg.dst_port)
-    loop (ttl: u8 = cfg.first_ttl, hops: Vec<btrace.model.Hop> = [], reached: bool = false) {
-        if ttl > cfg.max_ttl || reached {
-            break btrace.model.Trace { target: dest, proto: cfg.proto, hops, reached }
+    provide { TraceProgress.Ignore } {
+        let src = btrace.probe_io.ProbeIo.source_ip()
+        let udp = btrace.packet.udp_flow(src, dest, cfg.src_port, cfg.dst_port)
+        let icmp = btrace.packet.icmp_flow(src, dest, cfg.ident)
+        let tcp = btrace.packet.tcp_flow(src, dest, cfg.src_port, cfg.dst_port)
+        loop (ttl: u8 = cfg.first_ttl, hops: Vec<btrace.model.Hop> = [], reached: bool = false) {
+            if ttl > cfg.max_ttl || reached {
+                break btrace.model.Trace { target: dest, proto: cfg.proto, hops, reached }
+            }
+            let hop = trace_hop(dest, cfg, udp, icmp, tcp, ttl, probe_id(ttl, 0, cfg.probes))?
+            let stop = hop.kind is .Destination || hop.kind is .Unreachable
+            hops.push(move hop)
+            if ttl == 255 {
+                break btrace.model.Trace { target: dest, proto: cfg.proto, hops, reached: stop }
+            }
+            continue(ttl + 1, move hops, stop)
         }
-        let hop = trace_hop(dest, cfg, udp, icmp, tcp, ttl, probe_id(ttl, 0, cfg.probes))?
-        let stop = hop.kind is .Destination || hop.kind is .Unreachable
-        hops.push(move hop)
-        if ttl == 255 {
-            break btrace.model.Trace { target: dest, proto: cfg.proto, hops, reached: stop }
-        }
-        continue(ttl + 1, move hops, stop)
     }
 }
 
@@ -198,7 +203,7 @@ priv fn all_done(states: Vec<FlowState>) -> bool {
     true
 }
 
-priv fn probe_ttl(dest: btrace.model.Ip, cfg: btrace.model.Config, src: btrace.model.Ip, ttl: u8, move states: Vec<FlowState>) -> Vec<FlowState> needs { btrace.probe_io.ProbeIo, std.sys.Clock } fails { EngineError } {
+priv fn probe_ttl(dest: btrace.model.Ip, cfg: btrace.model.Config, src: btrace.model.Ip, ttl: u8, move states: Vec<FlowState>) -> Vec<FlowState> needs { btrace.probe_io.ProbeIo, std.sys.Clock, TraceProgress } fails { EngineError } {
     loop (i: u64 = 0, acc: Vec<FlowState> = states) {
         if i >= acc.len() {
             break acc
@@ -245,7 +250,7 @@ priv fn any_reached(flows: Vec<btrace.model.FlowTrace>) -> bool {
     false
 }
 
-priv fn trace_hop(dest: btrace.model.Ip, cfg: btrace.model.Config, udp: btrace.packet.UdpFlow, icmp: btrace.packet.IcmpFlow, tcp: btrace.packet.TcpFlow, ttl: u8, first_id: u16) -> btrace.model.Hop needs { btrace.probe_io.ProbeIo, std.sys.Clock } fails { EngineError } {
+priv fn trace_hop(dest: btrace.model.Ip, cfg: btrace.model.Config, udp: btrace.packet.UdpFlow, icmp: btrace.packet.IcmpFlow, tcp: btrace.packet.TcpFlow, ttl: u8, first_id: u16) -> btrace.model.Hop needs { btrace.probe_io.ProbeIo, std.sys.Clock, TraceProgress } fails { EngineError } {
     loop (idx: u64 = 0, probes: Vec<btrace.model.ProbeResult> = [], kind: btrace.model.HopKind = .Silent, addr: btrace.model.Ip = btrace.model.unspecified()) {
         if idx >= cfg.probes {
             break btrace.model.Hop { ttl, probes, kind, addr }
@@ -259,7 +264,7 @@ priv fn trace_hop(dest: btrace.model.Ip, cfg: btrace.model.Config, udp: btrace.p
     }
 }
 
-priv fn trace_hop_flow(dest: btrace.model.Ip, cfg: btrace.model.Config, src: btrace.model.Ip, ttl: u8, flow_id: u64) -> btrace.model.Hop needs { btrace.probe_io.ProbeIo, std.sys.Clock } fails { EngineError } {
+priv fn trace_hop_flow(dest: btrace.model.Ip, cfg: btrace.model.Config, src: btrace.model.Ip, ttl: u8, flow_id: u64) -> btrace.model.Hop needs { btrace.probe_io.ProbeIo, std.sys.Clock, TraceProgress } fails { EngineError } {
     let udp = btrace.flow.udp(src, dest, cfg, flow_id)
     let icmp = btrace.flow.icmp(src, dest, cfg, flow_id)
     let tcp = btrace.flow.tcp(src, dest, cfg, flow_id)
@@ -276,7 +281,7 @@ priv fn trace_hop_flow(dest: btrace.model.Ip, cfg: btrace.model.Config, src: btr
     }
 }
 
-priv fn send_wait(dest: btrace.model.Ip, cfg: btrace.model.Config, udp: btrace.packet.UdpFlow, icmp: btrace.packet.IcmpFlow, tcp: btrace.packet.TcpFlow, ttl: u8, idx: u64, flow_id: u64, id: u16) -> btrace.model.ProbeResult needs { btrace.probe_io.ProbeIo, std.sys.Clock } fails { EngineError } {
+priv fn send_wait(dest: btrace.model.Ip, cfg: btrace.model.Config, udp: btrace.packet.UdpFlow, icmp: btrace.packet.IcmpFlow, tcp: btrace.packet.TcpFlow, ttl: u8, idx: u64, flow_id: u64, id: u16) -> btrace.model.ProbeResult needs { btrace.probe_io.ProbeIo, std.sys.Clock, TraceProgress } fails { EngineError } {
     let seq = btrace.packet.tcp_seq(flow_id, ttl, idx)
     let packet = if cfg.proto is .Udp {
         btrace.packet.udp_probe(udp, ttl, id, cfg.payload_len)
@@ -295,7 +300,9 @@ priv fn silent_probe(id: u16) -> btrace.model.ProbeResult {
     btrace.model.ProbeResult { probe_idx: id.to_u64(), replied: false, addr: btrace.model.unspecified(), rtt_ns: 0, kind: .Silent, code: 0 }
 }
 
-priv fn wait_match(cfg: btrace.model.Config, dest: btrace.model.Ip, udp: btrace.packet.UdpFlow, icmp: btrace.packet.IcmpFlow, tcp: btrace.packet.TcpFlow, id: u16, seq: u32) -> btrace.model.ProbeResult needs { btrace.probe_io.ProbeIo, std.sys.Clock } fails { EngineError } {
+priv const PULSE_TICK_NS: u64 = 80_000_000
+
+priv fn wait_match(cfg: btrace.model.Config, dest: btrace.model.Ip, udp: btrace.packet.UdpFlow, icmp: btrace.packet.IcmpFlow, tcp: btrace.packet.TcpFlow, id: u16, seq: u32) -> btrace.model.ProbeResult needs { btrace.probe_io.ProbeIo, std.sys.Clock, TraceProgress } fails { EngineError } {
     let deadline = std.sys.Clock.now() + cfg.wait_ns
     let local = btrace.probe_io.ProbeIo.source_ip()
     loop {
@@ -304,10 +311,16 @@ priv fn wait_match(cfg: btrace.model.Config, dest: btrace.model.Ip, udp: btrace.
             break silent_probe(id)
         }
         let remain = deadline - now
-        let reply = try { btrace.probe_io.ProbeIo.recv_reply(remain)? } catch {
+        let slice = remain > PULSE_TICK_NS
+        let chunk = if slice { PULSE_TICK_NS } else { remain }
+        let reply = try { btrace.probe_io.ProbeIo.recv_reply(chunk)? } catch {
             err => fail from_probe(err),
         }
         if reply is .None {
+            if slice && std.sys.Clock.now() < deadline {
+                TraceProgress.tick()
+                continue
+            }
             break silent_probe(id)
         }
         let got = reply ?? btrace.probe_io.Reply { bytes: [], rtt_ns: 0, src: btrace.model.unspecified() }

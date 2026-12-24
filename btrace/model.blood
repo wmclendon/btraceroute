@@ -107,6 +107,7 @@ pub enum ConfigError {
     BadFlows
     BadFamily
     BadGraphics
+    BadGifSpeed
 }
 
 /// Trace configuration for the Paris engine.

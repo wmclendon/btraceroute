@@ -15,23 +15,24 @@ priv struct Rgba {
     a: u8
 }
 
+/// Node placement shared by the pixel, SVG, and GIF renderers.
 @derive(Copy)
-priv struct Placed {
-    id: u64
-    drop_x: f64
-    drop_y: f64
-    card_x: f64
-    card_y: f64
-    card_w: f64
-    card_h: f64
+pub struct Placed {
+    pub id: u64
+    pub drop_x: f64
+    pub drop_y: f64
+    pub card_x: f64
+    pub card_y: f64
+    pub card_w: f64
+    pub card_h: f64
 }
 
 priv const DROP_W: f64 = 36.0
 priv const DROP_H: f64 = 44.0
-priv const HEADER_H: u64 = 56
-priv const LEGEND_H: u64 = 78
-priv const LAYER_H: u64 = 148
-priv const PAD: u64 = 28
+pub const HEADER_H: u64 = 56
+pub const LEGEND_H: u64 = 78
+pub const LAYER_H: u64 = 148
+pub const PAD: u64 = 28
 
 priv fn rgb(r: u8, g: u8, b: u8) -> Rgba {
     Rgba { r, g, b, a: 255 }
@@ -539,6 +540,68 @@ priv fn draw_edge(mut c: Canvas, x0: f64, y0: f64, x1: f64, y1: f64, col: Rgba, 
     }
 }
 
+priv fn stamp_glow(mut c: Canvas, cx: f64, cy: f64, radius: f64, col: Rgba, alpha: f64) {
+    let x0 = std.f64.floor(cx - radius - 1.0).to_i64()
+    let y0 = std.f64.floor(cy - radius - 1.0).to_i64()
+    let x1 = std.f64.floor(cx + radius + 1.0).to_i64()
+    let y1 = std.f64.floor(cy + radius + 1.0).to_i64()
+    loop (yy: i64 = y0) {
+        if yy > y1 {
+            break
+        }
+        loop (xx: i64 = x0) {
+            if xx > x1 {
+                break
+            }
+            let d = std.f64.hypot(xx.to_f64() + 0.5 - cx, yy.to_f64() + 0.5 - cy)
+            let fall = 1.0 - d / radius
+            if fall > 0.0 {
+                blend(mut c, xx, yy, col, fall * fall * alpha)
+            }
+            continue(xx + 1)
+        }
+        continue(yy + 1)
+    }
+}
+
+priv fn bezier_point(x0: f64, y0: f64, x1: f64, y1: f64, t: f64) -> (f64, f64) {
+    let c1x = x0
+    let c1y = y0 + (y1 - y0) * 0.45
+    let c2x = x1
+    let c2y = y1 - (y1 - y0) * 0.45
+    (bezier(x0, c1x, c2x, x1, t), bezier(y0, c1y, c2y, y1, t))
+}
+
+/// Sliding pulse bead plus a short trailing glow along one artery.
+priv fn draw_pulse(mut c: Canvas, x0: f64, y0: f64, x1: f64, y1: f64, phase: f64, loss: f64) {
+    let silent = loss >= 100.0
+    let span = if silent { 0.42 } else { 1.0 }
+    let t = std.f64.clamp(phase, 0.0, 0.999) * span
+    let head = bezier_point(x0, y0, x1, y1, t)
+    if silent {
+        stamp_glow(mut c, head.0, head.1, 5.5, ash(), 0.28)
+        stamp_disc(mut c, head.0, head.1, 1.6, ash())
+        return
+    }
+    let trail_col = if loss >= 50.0 { scarlet() } else if loss > 0.0 { ember() } else { crimson() }
+    loop (k: u64 = 1) {
+        if k > 7 {
+            break
+        }
+        let back = t - k.to_f64() * 0.028
+        if back > 0.0 {
+            let p = bezier_point(x0, y0, x1, y1, back)
+            let fade = 0.42 - k.to_f64() * 0.05
+            stamp_glow(mut c, p.0, p.1, 4.2 - k.to_f64() * 0.25, trail_col, fade)
+        }
+        continue(k + 1)
+    }
+    stamp_glow(mut c, head.0, head.1, 9.0, scarlet(), 0.38)
+    stamp_glow(mut c, head.0, head.1, 6.0, crimson(), 0.55)
+    stamp_disc(mut c, head.0, head.1, 3.1, scarlet())
+    stamp_disc(mut c, head.0, head.1, 1.7, bone())
+}
+
 priv fn badge_label(edge: btrace.graph.Edge) -> str {
     let s = ms_short(edge.delta_ns)
     s.push(" · ")
@@ -580,7 +643,7 @@ priv fn family_text(ip: btrace.model.Ip) -> str {
 }
 
 /// Layout metrics for a graph: canvas size grows with ECMP width and hop count.
-priv fn canvas_size(graph: btrace.graph.PathGraph) -> (u64, u64) {
+pub fn canvas_size(graph: btrace.graph.PathGraph) -> (u64, u64) {
     let last = max_ttl(graph)
     let layers = last.to_u64() + 1
     let widest = loop (ttl: u8 = 0, best: u64 = 1) {
@@ -600,7 +663,8 @@ priv fn canvas_size(graph: btrace.graph.PathGraph) -> (u64, u64) {
     (if w < 720 { 720 } else { w }, h)
 }
 
-priv fn place_nodes(graph: btrace.graph.PathGraph, canvas_w: u64) -> Vec<Placed> {
+/// Place every graph node onto the shared DAG lanes.
+pub fn place_nodes(graph: btrace.graph.PathGraph, canvas_w: u64) -> Vec<Placed> {
     let last = max_ttl(graph)
     let placed: Vec<Placed> = []
     loop (ttl: u8 = 0, acc: Vec<Placed> = placed) {
@@ -701,6 +765,11 @@ priv fn node_subline(node: btrace.graph.Node, secondary: str) -> str {
 
 /// Render `graph` into an RGBA canvas.
 pub fn render_canvas(result: btrace.engine.TraceResult, target_name: str, mut cache: btraceroute.rdns.Cache, dns: bool) -> Canvas needs { btraceroute.rdns.NameSys } {
+    render_canvas_pulse(result, target_name, mut cache, dns, .None)
+}
+
+/// Render `graph` with an optional artery pulse in `[0.0, 1.0)`.
+pub fn render_canvas_pulse(result: btrace.engine.TraceResult, target_name: str, mut cache: btraceroute.rdns.Cache, dns: bool, pulse_phase: Option<f64>) -> Canvas needs { btraceroute.rdns.NameSys } {
     let graph = result.graph.clone()
     let size = canvas_size(graph)
     let canvas = Canvas.filled(size.0, size.1, surface())
@@ -716,6 +785,9 @@ pub fn render_canvas(result: btrace.engine.TraceResult, target_name: str, mut ca
             let col = edge_color(e.loss_pct, e.flows.len())
             let thick = if e.flows.len() > 1 { 1.85 } else { 1.55 }
             draw_edge(mut canvas, a.drop_x, a.drop_y + 22.0, b.drop_x, b.drop_y - 22.0, col, thick)
+            if pulse_phase is .Some(phase) {
+                draw_pulse(mut canvas, a.drop_x, a.drop_y + 22.0, b.drop_x, b.drop_y - 22.0, phase, e.loss_pct)
+            }
         }
         continue(i + 1)
     }
@@ -843,6 +915,44 @@ pub fn canvas_png(canvas: Canvas) -> Vec<u8> {
 /// Render the path graph as PNG bytes.
 pub fn render_png(result: btrace.engine.TraceResult, target_name: str, mut cache: btraceroute.rdns.Cache, dns: bool) -> Vec<u8> needs { btraceroute.rdns.NameSys } {
     canvas_png(render_canvas(result, target_name, mut cache, dns))
+}
+
+/// Render the path graph as PNG bytes with an optional artery pulse.
+pub fn render_png_pulse(result: btrace.engine.TraceResult, target_name: str, mut cache: btraceroute.rdns.Cache, dns: bool, pulse_phase: Option<f64>) -> Vec<u8> needs { btraceroute.rdns.NameSys } {
+    canvas_png(render_canvas_pulse(result, target_name, mut cache, dns, pulse_phase))
+}
+
+priv fn blit_canvas(mut dst: Canvas, src: Canvas) {
+    let copy_w = if src.w < dst.w { src.w } else { dst.w }
+    let copy_h = if src.h < dst.h { src.h } else { dst.h }
+    loop (y: u64 = 0) {
+        if y >= copy_h {
+            break
+        }
+        loop (x: u64 = 0) {
+            if x >= copy_w {
+                break
+            }
+            let si = (y * src.w + x) * 4
+            let di = (y * dst.w + x) * 4
+            dst.pixels[di] = src.pixels[si]
+            dst.pixels[di + 1] = src.pixels[si + 1]
+            dst.pixels[di + 2] = src.pixels[si + 2]
+            dst.pixels[di + 3] = src.pixels[si + 3]
+            continue(x + 1)
+        }
+        continue(y + 1)
+    }
+}
+
+/// Pad `src` onto a `w`×`h` surface so GIF frames share one canvas.
+pub fn pad_canvas(move src: Canvas, w: u64, h: u64) -> Canvas {
+    if src.w == w && src.h == h {
+        return src
+    }
+    let canvas = Canvas.filled(w, h, surface())
+    blit_canvas(mut canvas, src)
+    canvas
 }
 
 /// Rasterize a lone blood-drop for fill-level tests. Returns `(width, height, rgba)`.

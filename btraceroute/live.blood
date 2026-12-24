@@ -8,6 +8,9 @@ pub struct ScreenState {
     pub started: bool
     pub aborted: bool
     pub mode: btraceroute.term_gfx.Mode
+    pub pulse_phase: f64
+    pub last: Option<btrace.engine.TraceResult>
+    pub snaps: Vec<btrace.engine.TraceResult>
 }
 
 priv fn graph_proto_label(result: btrace.engine.TraceResult) -> str {
@@ -93,10 +96,15 @@ priv fn saw_signal(watcher: std.sys.SignalWatcher) -> bool needs { std.sys.Signa
     got is .Some(.Int) || got is .Some(.Term) || got is .Some(.Hup) || got is .Some(.Quit)
 }
 
-priv fn draw(move state: ScreenState, move result: btrace.engine.TraceResult, watcher: std.sys.SignalWatcher) -> ScreenState needs { std.sys.Stdio, std.sys.Tty, std.sys.Env, std.sys.Signals, std.os.Libc, btraceroute.rdns.NameSys } {
-    if saw_signal(watcher) {
-        state.aborted = true
+priv fn pulse_of(state: ScreenState, clean: bool) -> Option<f64> {
+    if clean || state.args.no_pulse {
+        .None
+    } else {
+        .Some(state.pulse_phase)
     }
+}
+
+priv fn paint(move state: ScreenState, move result: btrace.engine.TraceResult, clean: bool) -> ScreenState needs { std.sys.Stdio, std.sys.Tty, std.sys.Env, std.os.Libc, btraceroute.rdns.NameSys } {
     if state.aborted {
         if state.started {
             restore_terminal(state.mode)
@@ -112,8 +120,9 @@ priv fn draw(move state: ScreenState, move result: btrace.engine.TraceResult, wa
     let color = btraceroute.style.color_enabled(state.args)
     let cache = btraceroute.rdns.Cache.new()
     let filled = btraceroute.render_json.with_dns(move result, mut cache, !state.args.no_dns)
+    let pulse = pulse_of(state, clean)
     if state.mode is .Kitty | .Iterm2 {
-        let png = btraceroute.render_pixel.render_png(filled, state.args.target, mut cache, !state.args.no_dns)
+        let png = btraceroute.render_pixel.render_png_pulse(filled, state.args.target, mut cache, !state.args.no_dns, pulse)
         let first = state.prev_lines == 0
         let frame = if state.mode is .Kitty {
             btraceroute.term_gfx.kitty_redraw(png, first)
@@ -130,6 +139,7 @@ priv fn draw(move state: ScreenState, move result: btrace.engine.TraceResult, wa
     opt.width = width
     opt.dns = !state.args.no_dns
     opt.proto_label = graph_proto_label(filled)
+    opt.pulse_phase = if color { pulse } else { .None }
     let frame = btraceroute.render_graph.render(filled.graph, state.args.target, mut cache, opt)
     let out = ""
     if state.prev_lines > 0 {
@@ -140,6 +150,18 @@ priv fn draw(move state: ScreenState, move result: btrace.engine.TraceResult, wa
     std.sys.Stdio.write_out(out) ?? ()
     state.prev_lines = btraceroute.render_graph.line_count(frame)
     state
+}
+
+priv fn draw(move state: ScreenState, move result: btrace.engine.TraceResult, watcher: std.sys.SignalWatcher, clean: bool) -> ScreenState needs { std.sys.Stdio, std.sys.Tty, std.sys.Env, std.sys.Signals, std.os.Libc, btraceroute.rdns.NameSys } {
+    if saw_signal(watcher) {
+        state.aborted = true
+    }
+    paint(move state, move result, clean)
+}
+
+priv fn advance_pulse(phase: f64) -> f64 {
+    let next = phase + 0.11
+    if next >= 1.0 { next - 1.0 } else { next }
 }
 
 priv fn release_screen(move state: Shared<Mutex<ScreenState>>) needs { std.sys.Stdio } {
@@ -166,12 +188,28 @@ pub layer Screen.Live(state: Shared<Mutex<ScreenState>>, move watcher: std.sys.S
     defer close_watch(move watcher)
     fn hop_done(move result: btrace.engine.TraceResult) {
         Shared.with_mutex(state) { mut screen =>
-            screen = draw(screen.clone(), move result, watcher)
+            if screen.args.export_gif.len() > 0 {
+                screen.snaps.push(result.clone())
+            }
+            screen.last = .Some(result.clone())
+            screen.pulse_phase = advance_pulse(screen.pulse_phase)
+            screen = draw(screen.clone(), move result, watcher, false)
         }
     }
     fn cancelled() -> bool {
         Shared.with_mutex(state) { screen =>
             screen.aborted
+        }
+    }
+    fn tick() {
+        Shared.with_mutex(state) { mut screen =>
+            if screen.args.no_pulse {
+                return
+            }
+            if screen.last is .Some(prev) {
+                screen.pulse_phase = advance_pulse(screen.pulse_phase)
+                screen = draw(screen.clone(), prev.clone(), watcher, false)
+            }
         }
     }
 }
@@ -186,10 +224,22 @@ pub fn screen_shared(move args: btraceroute.cli.Args, dest: btrace.model.Ip) -> 
     let tty = stdout_is_tty()
     let probe = btraceroute.term_gfx.probe_from_env(args, tty)
     let mode = btraceroute.term_gfx.resolve(probe)
-    Shared.new_mutex(ScreenState { prev_lines: 0, args, dest, started: false, aborted: false, mode })
+    Shared.new_mutex(ScreenState { prev_lines: 0, args, dest, started: false, aborted: false, mode, pulse_phase: 0.0, last: .None, snaps: [] })
 }
 
-/// Restore the cursor and drop live screen state.
-pub fn finish(move state: Shared<Mutex<ScreenState>>) needs { std.sys.Stdio } {
+/// Copy GIF snapshots recorded during a live trace.
+pub fn take_snaps(state: Shared<Mutex<ScreenState>>) -> Vec<btrace.engine.TraceResult> {
+    Shared.with_mutex(state) { screen =>
+        screen.snaps.clone()
+    }
+}
+
+/// Draw a clean completed frame, restore the cursor, and drop live screen state.
+pub fn finish(move state: Shared<Mutex<ScreenState>>) needs { std.sys.Stdio, std.sys.Tty, std.sys.Env, std.os.Libc, btraceroute.rdns.NameSys } {
+    Shared.with_mutex(state) { mut screen =>
+        if screen.started && !screen.aborted && screen.last is .Some(prev) {
+            screen = paint(screen.clone(), prev.clone(), true)
+        }
+    }
     release_screen(move state)
 }
