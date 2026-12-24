@@ -1,7 +1,7 @@
 namespace btrace
 
-/// Library version. Matches the `0.1.0-alpha.4` CLI release.
-pub const VERSION: str = "0.1.0-alpha.4"
+/// Library version. Matches the `0.1.0-alpha.5` CLI release.
+pub const VERSION: str = "0.1.0-alpha.5"
 
 /// Default first TTL.
 pub const DEFAULT_FIRST_TTL: u8 = 1
@@ -17,6 +17,12 @@ pub const DEFAULT_WAIT_MS: u64 = 1000
 
 /// Default UDP destination port for Paris probes.
 pub const DEFAULT_UDP_PORT: u16 = 33434
+
+/// Default TCP destination port for Paris SYN probes.
+pub const DEFAULT_TCP_PORT: u16 = 80
+
+/// Default TCP source port for flow 0. Later flows add the flow index.
+pub const DEFAULT_TCP_SRC_PORT: u16 = 33435
 
 /// Default Paris flow count. `--flows 1` keeps Phase 1 single-flow behavior.
 pub const DEFAULT_FLOWS: u64 = 6

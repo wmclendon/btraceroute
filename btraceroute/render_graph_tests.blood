@@ -145,3 +145,29 @@ test "silent hops and routing loops are labeled" {
         assert text.contains("○") || text.contains("●") || text.contains("◑") || text.contains("◔") || text.contains("◕")
     }
 }
+
+test "TCP Unicode and ASCII graphs show protocol and port in the header" {
+    let hops: Vec<btrace.probe_io.ScriptHop> = []
+    hops.push(hop(1, btrace.model.ipv4(0x0a000001), .TimeExceeded))
+    hops.push(flow_hop(2, 0, btrace.model.ipv4(0x0a000101), .TimeExceeded))
+    hops.push(flow_hop(2, 1, btrace.model.ipv4(0x0a000201), .TimeExceeded))
+    hops.push(hop(3, btrace.model.ipv4(0x0a000401), .Destination))
+    let topo = btrace.probe_io.Topology { src: btrace.model.ipv4(0x0a000002), hops }
+    let cfg = btrace.model.Config.default()
+    cfg.proto = .Tcp
+    cfg.dst_port = 80
+    cfg.flows = 2
+    cfg.max_ttl = 6
+    cfg.probes = 1
+    cfg.wait_ns = 1_000_000
+    provide { std.sys.Clock.Live, btrace.probe_io.ProbeIo.Fake(btrace.probe_io.fake_shared(topo, .Tcp, btrace.model.ipv4(0x0a000401))), btraceroute.rdns.NameSys } {
+        let result = btrace.engine.trace_flows(btrace.model.ipv4(0x0a000401), cfg)?
+        let cache = btraceroute.rdns.Cache.new()
+        let uni = render(result.graph, "tcp.diamond", mut cache, Options { ascii: false, color: false, width: 100, dns: false, proto_label: "TCP port 80 IPv4" })
+        assert uni.contains("TCP port 80")
+        assert uni.contains("IPv4")
+        let ascii = render(result.graph, "tcp.diamond", mut cache, Options { ascii: true, color: false, width: 80, dns: false, proto_label: "TCP port 80 IPv4" })
+        assert ascii.contains("TCP port 80")
+        assert ascii.contains("|")
+    }
+}

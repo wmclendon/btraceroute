@@ -563,8 +563,16 @@ priv fn find_placed(placed: Vec<Placed>, id: u64) -> Option<Placed> {
     .None
 }
 
-priv fn proto_text(proto: btrace.model.Proto) -> str {
-    if proto is .Icmp { "ICMP" } else { "UDP" }
+priv fn proto_text(result: btrace.engine.TraceResult) -> str {
+    if result.proto is .Icmp {
+        return "ICMP"
+    }
+    if result.proto is .Tcp {
+        let label = "TCP port "
+        label.push_u64(result.config.dst_port.to_u64())
+        return label
+    }
+    "UDP"
 }
 
 priv fn family_text(ip: btrace.model.Ip) -> str {
@@ -642,7 +650,7 @@ priv fn draw_header(mut c: Canvas, target: str, result: btrace.engine.TraceResul
     let title = "btraceroute "
     title.push(target)
     title.push("  ·  ")
-    title.push(proto_text(result.proto))
+    title.push(proto_text(result))
     title.push("  ·  ")
     title.push(family_text(result.target))
     title.push("  ·  ")

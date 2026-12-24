@@ -146,6 +146,62 @@ test "Paris IPv6 UDP probes keep the 5-tuple and checksum across hop limits" {
     assert ib.hop_limit == 4
 }
 
+test "IPv4 TCP SYN checksum matches the RFC 1071 pseudo-header vector" {
+    let flow = tcp_flow(btrace.model.ipv4(0x0a000001), btrace.model.ipv4(0x08080808), 0xc001, 80)
+    let seq = tcp_seq(1, 1, 0)
+    assert seq == 0xb7010101
+    let pkt = tcp_probe(flow, 1, seq)
+    let tcp = decode_tcp(pkt, IPV4_MIN_HDR)?
+    assert tcp.src_port == 0xc001
+    assert tcp.dst_port == 80
+    assert tcp.seq == seq
+    assert tcp.flags == TCP_SYN
+    assert tcp.checksum == 0x1d7e
+    let stored = tcp.checksum
+    let raw = std.bytes.Bytes.from_vec(move pkt.clone())
+    raw.put_u16_be(IPV4_MIN_HDR + 16, 0)
+    let ip = decode_ipv4(pkt)?
+    assert tcp_checksum(ip.src, ip.dst, raw.view_of()[IPV4_MIN_HDR..]) == stored
+}
+
+test "IPv6 TCP SYN checksum matches the RFC 1071 pseudo-header vector" {
+    let flow = tcp_flow(v6_src(), v6_dst(), 0xc001, 80)
+    let seq = tcp_seq(1, 1, 0)
+    let pkt = tcp_probe(flow, 1, seq)
+    let tcp = decode_tcp(pkt, IPV6_HDR)?
+    assert tcp.checksum == 0xdc19
+    let raw = std.bytes.Bytes.from_vec(move pkt.clone())
+    raw.put_u16_be(IPV6_HDR + 16, 0)
+    assert tcp6_checksum(v6_src(), v6_dst(), raw.view_of()[IPV6_HDR..]) == tcp.checksum
+}
+
+test "Paris TCP probes keep the 5-tuple across TTL and sequence numbers" {
+    let flow = tcp_flow(btrace.model.ipv4(0x0a000001), btrace.model.ipv4(0x08080808), 33435, 80)
+    let a = tcp_probe(flow, 1, tcp_seq(0, 1, 0))
+    let b = tcp_probe(flow, 4, tcp_seq(0, 4, 2))
+    assert tcp_flow_invariant(a, b)
+    let ta = decode_tcp(a, IPV4_MIN_HDR)?
+    let tb = decode_tcp(b, IPV4_MIN_HDR)?
+    assert ta.seq != tb.seq
+    assert tcp_seq_flow(ta.seq) == 0
+    assert tcp_seq_ttl(tb.seq) == 4
+    let other = tcp_flow(btrace.model.ipv4(0x0a000001), btrace.model.ipv4(0x08080808), 33436, 80)
+    let c = tcp_probe(other, 1, tcp_seq(1, 1, 0))
+    assert !tcp_flow_invariant(a, c)
+}
+
+test "Paris IPv6 TCP probes keep the 5-tuple across hop limits" {
+    let flow = tcp_flow(v6_src(), v6_dst(), 33435, 80)
+    let a = tcp_probe(flow, 1, tcp_seq(0, 1, 0))
+    let b = tcp_probe(flow, 3, tcp_seq(0, 3, 1))
+    assert tcp_flow_invariant(a, b)
+    let other = tcp_flow(v6_src(), v6_dst(), 33436, 80)
+    let c = tcp_probe(other, 1, tcp_seq(1, 1, 0))
+    assert decode_tcp(a, IPV6_HDR)?.src_port == 33435
+    assert decode_tcp(c, IPV6_HDR)?.src_port == 33436
+    assert l4_offset(a) == IPV6_HDR
+}
+
 test "Paris ICMPv6 probes keep type, ident, and checksum across sequence numbers" {
     let flow = icmp_flow(v6_src(), v6_dst(), 0xbeef)
     let a = icmp_probe(flow, 1, 1, 16)

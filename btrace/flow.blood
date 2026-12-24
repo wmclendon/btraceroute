@@ -11,8 +11,17 @@ pub struct FlowKey {
 
 /// Assign a distinct Paris 5-tuple / ICMP identifier to `flow_id`.
 /// Flow 0 keeps the Phase 1 ports and ICMP ident so `--flows 1` matches a single-flow trace.
+/// TCP keeps a constant destination port and varies the source port so ECMP L4 hashes split flows.
 pub fn key(cfg: btrace.model.Config, flow_id: u64) -> FlowKey {
     let bump = flow_id.to_u16()
+    if cfg.proto is .Tcp {
+        return FlowKey {
+            id: flow_id,
+            src_port: cfg.src_port + bump,
+            dst_port: cfg.dst_port,
+            ident: cfg.ident + bump,
+        }
+    }
     FlowKey {
         id: flow_id,
         src_port: cfg.src_port,
@@ -33,6 +42,12 @@ pub fn icmp(src: btrace.model.Ip, dest: btrace.model.Ip, cfg: btrace.model.Confi
     btrace.packet.icmp_flow(src, dest, k.ident)
 }
 
+/// Paris TCP SYN flow for `flow_id`, with a constant 5-tuple.
+pub fn tcp(src: btrace.model.Ip, dest: btrace.model.Ip, cfg: btrace.model.Config, flow_id: u64) -> btrace.packet.TcpFlow {
+    let k = key(cfg, flow_id)
+    btrace.packet.tcp_flow(src, dest, k.src_port, k.dst_port)
+}
+
 /// Recover a UDP flow id from a destination port assigned by `key`.
 pub fn udp_id(cfg: btrace.model.Config, dst_port: u16) -> u64 {
     if dst_port < cfg.dst_port {
@@ -48,6 +63,15 @@ pub fn icmp_id(cfg: btrace.model.Config, ident: u16) -> u64 {
         0
     } else {
         (ident - cfg.ident).to_u64()
+    }
+}
+
+/// Recover a TCP flow id from a source port assigned by `key`.
+pub fn tcp_id(cfg: btrace.model.Config, src_port: u16) -> u64 {
+    if src_port < cfg.src_port {
+        0
+    } else {
+        (src_port - cfg.src_port).to_u64()
     }
 }
 

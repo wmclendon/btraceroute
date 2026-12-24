@@ -242,6 +242,16 @@ pub fn match_icmp_quote(quote: Quote, flow: btrace.packet.IcmpFlow, seq: u16) ->
     quote.proto == proto && quote.src == flow.src && quote.dst == flow.dst && quote.icmp_ident == flow.ident && quote.icmp_seq == seq && quote.icmp_csum == flow.checksum
 }
 
+/// Reconstruct the 32-bit TCP sequence quoted in the first 8 L4 bytes.
+pub fn quote_tcp_seq(quote: Quote) -> u32 {
+    (quote.icmp_ident.to_u32() << 16) | quote.icmp_seq.to_u32()
+}
+
+/// True when `quote` belongs to the TCP SYN probe identified by `flow` and `seq`.
+pub fn match_tcp(quote: Quote, flow: btrace.packet.TcpFlow, seq: u32) -> bool {
+    quote.proto == btrace.packet.PROTO_TCP && quote.src == flow.src && quote.dst == flow.dst && quote.sport == flow.src_port && quote.dport == flow.dst_port && quote_tcp_seq(quote) == seq
+}
+
 /// Build a synthetic IPv4+ICMP Time Exceeded quoting `probe` for Fake traces and tests.
 pub fn craft_time_exceeded(from: btrace.model.Ip, probe: [u8]) -> Vec<u8> {
     if btrace.model.is_v6(from) || (probe.len() > 0 && (probe[0] >> 4) == 6) {

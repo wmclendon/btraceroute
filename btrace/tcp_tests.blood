@@ -1,0 +1,84 @@
+namespace btrace.tcp
+
+priv fn v4_flow() -> btrace.packet.TcpFlow {
+    btrace.packet.tcp_flow(btrace.model.ipv4(0x0a000001), btrace.model.ipv4(0x08080808), 33435, 80)
+}
+
+priv fn v6(text: str) -> btrace.model.Ip {
+    btrace.model.parse_ip(text) ?? btrace.model.unspecified()
+}
+
+priv fn v6_flow() -> btrace.packet.TcpFlow {
+    btrace.packet.tcp_flow(v6("2001:db8::2"), v6("2001:db8::1"), 33435, 80)
+}
+
+test "IPv4 TCP SYN-ACK matches ack = seq + 1 and rejects unrelated packets" {
+    let flow = v4_flow()
+    let seq = btrace.packet.tcp_seq(0, 3, 1)
+    let reply = craft_synack(flow, seq)
+    let incoming = parse_incoming(reply, flow.dst, flow.src)?
+    assert match_reply(incoming, flow, seq)
+    assert !match_reply(incoming, flow, seq + 7)
+    let other = btrace.packet.tcp_flow(flow.src, flow.dst, 40000, 80)
+    assert !match_reply(incoming, other, seq)
+}
+
+test "IPv4 TCP RST-ACK and bare RST match a closed port" {
+    let flow = v4_flow()
+    let seq = btrace.packet.tcp_seq(0, 2, 0)
+    let rst = craft_rst(flow, seq)
+    let incoming = parse_incoming(rst, flow.dst, flow.src)?
+    assert match_reply(incoming, flow, seq)
+    assert !match_reply(incoming, flow, seq + 1)
+    let bare = craft_bare_rst(flow)
+    let bare_in = parse_incoming(bare, flow.dst, flow.src)?
+    assert match_reply(bare_in, flow, seq)
+}
+
+test "IPv6 TCP SYN-ACK and RST replies match the Paris 5-tuple" {
+    let flow = v6_flow()
+    let seq = btrace.packet.tcp_seq(2, 4, 0)
+    let synack = craft_synack(flow, seq)
+    let incoming = parse_incoming(synack, flow.dst, flow.src)?
+    assert match_reply(incoming, flow, seq)
+    let rst = craft_rst(flow, seq)
+    let rst_in = parse_incoming(rst, flow.dst, flow.src)?
+    assert match_reply(rst_in, flow, seq)
+}
+
+test "local outbound TCP SYNs are treated as noise" {
+    let flow = v4_flow()
+    let probe = btrace.packet.tcp_probe(flow, 1, btrace.packet.tcp_seq(0, 1, 0))
+    let incoming = parse_incoming(probe, flow.src, flow.dst)?
+    assert is_local_noise(incoming, flow.src)
+    assert !match_reply(incoming, flow, btrace.packet.tcp_seq(0, 1, 0))
+    let loop_flow = btrace.packet.tcp_flow(btrace.model.ipv4(0x7f000001), btrace.model.ipv4(0x7f000001), 33435, 80)
+    let seq = btrace.packet.tcp_seq(0, 1, 0)
+    let rst = craft_rst(loop_flow, seq)
+    let rst_in = parse_incoming(rst, loop_flow.dst, loop_flow.src)?
+    assert !is_local_noise(rst_in, loop_flow.src)
+    assert match_reply(rst_in, loop_flow, seq)
+}
+
+test "bare IPv6 TCP from a high source port is not mistaken for IPv4" {
+    let flow = v6_flow()
+    let seq = btrace.packet.tcp_seq(0, 1, 0)
+    let reply = craft_synack(flow, seq)
+    // Fake replies include an IPv6 header. Strip it to mimic a Linux raw IPv6 TCP socket
+    // delivering a SYN-ACK whose source port is 80, then rewrite the source port to 18081
+    // so the first byte is 0x46 and would collide with an IPv4 version nibble.
+    let bare = reply.view_of()[btrace.packet.IPV6_HDR..].to_vec()
+    bare[0] = 0x46
+    bare[1] = 0xa1
+    assert looks_like_tcp(bare)
+    let incoming = parse_incoming(bare, flow.dst, flow.src)?
+    assert incoming.src_port == 0x46a1
+}
+
+test "ICMPv6 Time Exceeded is not classified as a bare TCP segment" {
+    let flow = v6_flow()
+    let probe = btrace.packet.tcp_probe(flow, 2, btrace.packet.tcp_seq(0, 2, 0))
+    let reply = btrace.icmp.craft_time_exceeded(v6("2001:db8::ff"), probe)
+    assert !looks_like_tcp(reply)
+    assert btrace.icmp.looks_like_icmp6(reply)
+}

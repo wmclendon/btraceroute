@@ -1,17 +1,18 @@
 namespace btraceroute.render_graph
 
 /// Drawing and color choices for the layered path graph.
-@derive(Copy, Eq)
+@derive(Eq)
 pub struct Options {
     pub ascii: bool
     pub color: bool
     pub width: u64
     pub dns: bool
+    pub proto_label: str = ""
 }
 
 /// Default graph options for an 80-column Unicode terminal.
 pub fn Options.default() -> Options {
-    Options { ascii: false, color: false, width: 80, dns: false }
+    Options { ascii: false, color: false, width: 80, dns: false, proto_label: "" }
 }
 
 priv struct Glyphs {
@@ -348,6 +349,10 @@ pub fn render(graph: btrace.graph.PathGraph, target_name: str, mut cache: btrace
     out.push(btraceroute.style.paint(opt.color, btraceroute.style.EMBER, "btraceroute"))
     out.push(" ")
     out.push(target_name)
+    if opt.proto_label.len() > 0 {
+        out.push("  ")
+        out.push(opt.proto_label)
+    }
     out.push("\n")
     let last = max_ttl(graph)
     let body = loop (ttl: u8 = 0, acc: str = out) {

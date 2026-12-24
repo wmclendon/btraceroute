@@ -14,6 +14,9 @@ pub const PROTO_ICMP: u8 = 1
 /// IPv4 protocol number for UDP.
 pub const PROTO_UDP: u8 = 17
 
+/// IPv4 protocol number and IPv6 next-header for TCP.
+pub const PROTO_TCP: u8 = 6
+
 /// IPv6 next-header for ICMPv6.
 pub const PROTO_ICMPV6: u8 = 58
 
@@ -28,6 +31,21 @@ pub const UDP_HDR: u64 = 8
 
 /// ICMP Echo header length in bytes (type, code, checksum, id, seq).
 pub const ICMP_HDR: u64 = 8
+
+/// Minimum TCP header length in bytes (no options).
+pub const TCP_HDR: u64 = 20
+
+/// TCP SYN flag.
+pub const TCP_SYN: u8 = 0x02
+
+/// TCP RST flag.
+pub const TCP_RST: u8 = 0x04
+
+/// TCP ACK flag.
+pub const TCP_ACK: u8 = 0x10
+
+/// Magic high byte stored in Paris TCP sequence numbers.
+pub const TCP_SEQ_MAGIC: u32 = 0xb7000000
 
 /// Decoded IPv4 header. Addresses are host-order `u32` with the first octet in the high byte.
 @derive(Copy, Eq, Show)
@@ -94,6 +112,29 @@ pub struct IcmpFlow {
     pub dst: btrace.model.Ip
     pub ident: u16
     pub checksum: u16
+}
+
+/// Decoded TCP header. Sequence and acknowledgement numbers are host-order `u32`.
+@derive(Copy, Eq, Show)
+pub struct Tcp {
+    pub src_port: u16
+    pub dst_port: u16
+    pub seq: u32
+    pub ack: u32
+    pub data_off: u8
+    pub flags: u8
+    pub window: u16
+    pub checksum: u16
+    pub urgent: u16
+}
+
+/// One Paris TCP flow: the 5-tuple stays constant. Sequence numbers carry probe identity.
+@derive(Copy, Eq, Show)
+pub struct TcpFlow {
+    pub src: btrace.model.Ip
+    pub dst: btrace.model.Ip
+    pub src_port: u16
+    pub dst_port: u16
 }
 
 /// RFC 1071 one's-complement checksum of `bytes`.
@@ -286,6 +327,52 @@ pub fn decode_icmp_echo(bytes: [u8], offset: u64) -> IcmpEcho fails { PacketErro
     }
 }
 
+/// Decode a TCP header at `offset`.
+pub fn decode_tcp(bytes: [u8], offset: u64) -> Tcp fails { PacketError } {
+    if bytes.len() < offset + TCP_HDR {
+        fail .TooShort
+    }
+    let off_flags = bytes[offset + 12]
+    Tcp {
+        src_port: std.bytes.load_u16_be(bytes, offset),
+        dst_port: std.bytes.load_u16_be(bytes, offset + 2),
+        seq: std.bytes.load_u32_be(bytes, offset + 4),
+        ack: std.bytes.load_u32_be(bytes, offset + 8),
+        data_off: off_flags >> 4,
+        flags: bytes[offset + 13],
+        window: std.bytes.load_u16_be(bytes, offset + 14),
+        checksum: std.bytes.load_u16_be(bytes, offset + 16),
+        urgent: std.bytes.load_u16_be(bytes, offset + 18),
+    }
+}
+
+/// Encode `(flow, ttl, probe_idx)` plus a magic tag into a 32-bit TCP sequence number.
+/// ICMP Time Exceeded quotes the first 8 TCP bytes (`src_port`, `dst_port`, `seq`).
+pub fn tcp_seq(flow_id: u64, ttl: u8, probe_idx: u64) -> u32 {
+    let probe = (probe_idx + 1) & 0xff
+    TCP_SEQ_MAGIC | ((flow_id & 0xff).to_u32() << 16) | (ttl.to_u32() << 8) | probe.to_u32()
+}
+
+/// Recover the flow index stored in a Paris TCP sequence number.
+pub fn tcp_seq_flow(seq: u32) -> u64 {
+    ((seq >> 16) & 0xff).to_u64()
+}
+
+/// Recover the TTL stored in a Paris TCP sequence number.
+pub fn tcp_seq_ttl(seq: u32) -> u8 {
+    ((seq >> 8) & 0xff).to_u8()
+}
+
+/// Recover the 1-based probe index stored in a Paris TCP sequence number.
+pub fn tcp_seq_probe(seq: u32) -> u64 {
+    (seq & 0xff).to_u64()
+}
+
+/// True when `seq` carries the Paris TCP magic tag.
+pub fn tcp_seq_tagged(seq: u32) -> bool {
+    (seq & 0xff000000) == TCP_SEQ_MAGIC
+}
+
 /// UDP checksum over the IPv4 pseudo-header plus the UDP datagram.
 pub fn udp_checksum(src: u32, dst: u32, udp: [u8]) -> u16 {
     let pseudo = std.bytes.Bytes.with_capacity(12 + udp.len())
@@ -322,6 +409,24 @@ pub fn udp6_checksum(src: btrace.model.Ip, dst: btrace.model.Ip, udp: [u8]) -> u
 /// ICMPv6 checksum over the IPv6 pseudo-header plus the ICMPv6 message.
 pub fn icmp6_checksum(src: btrace.model.Ip, dst: btrace.model.Ip, icmp: [u8]) -> u16 {
     ipv6_pseudo_checksum(src, dst, PROTO_ICMPV6, icmp)
+}
+
+/// TCP checksum over the IPv4 pseudo-header plus the TCP segment.
+pub fn tcp_checksum(src: u32, dst: u32, tcp: [u8]) -> u16 {
+    let pseudo = std.bytes.Bytes.with_capacity(12 + tcp.len())
+    pseudo.push_u32_be(src)
+    pseudo.push_u32_be(dst)
+    pseudo.push_byte(0)
+    pseudo.push_byte(PROTO_TCP)
+    pseudo.push_u16_be(tcp.len().to_u16())
+    pseudo.push_bytes(tcp)
+    let csum = checksum(pseudo.view_of())
+    if csum == 0 { 0xffff } else { csum }
+}
+
+/// TCP checksum over the IPv6 pseudo-header plus the TCP segment.
+pub fn tcp6_checksum(src: btrace.model.Ip, dst: btrace.model.Ip, tcp: [u8]) -> u16 {
+    ipv6_pseudo_checksum(src, dst, PROTO_TCP, tcp)
 }
 
 priv fn v4_bits(ip: btrace.model.Ip) -> u32 {
@@ -365,6 +470,78 @@ pub fn udp_probe(flow: UdpFlow, ttl: u8, probe_id: u16, payload_len: u64) -> Vec
     } else {
         udp_probe_raw(v4_bits(flow.src), v4_bits(flow.dst), flow.src_port, flow.dst_port, ttl, probe_id, flow.checksum, mut_len)
     }
+}
+
+/// Build a Paris TCP SYN flow from a constant 5-tuple.
+pub fn tcp_flow(src: btrace.model.Ip, dst: btrace.model.Ip, src_port: u16, dst_port: u16) -> TcpFlow {
+    TcpFlow { src, dst, src_port, dst_port }
+}
+
+/// Build a 20-byte Paris TCP SYN probe. The 5-tuple stays constant; `seq` carries probe identity.
+pub fn tcp_probe(flow: TcpFlow, ttl: u8, seq: u32) -> Vec<u8> {
+    if btrace.model.is_v6(flow.dst) {
+        tcp6_probe_raw(flow.src, flow.dst, flow.src_port, flow.dst_port, ttl, seq)
+    } else {
+        tcp_probe_raw(v4_bits(flow.src), v4_bits(flow.dst), flow.src_port, flow.dst_port, ttl, seq)
+    }
+}
+
+priv fn tcp_probe_raw(src: u32, dst: u32, src_port: u16, dst_port: u16, ttl: u8, seq: u32) -> Vec<u8> {
+    let total = IPV4_MIN_HDR + TCP_HDR
+    let pkt = std.bytes.Bytes.with_capacity(total)
+    let ip = Ipv4 {
+        version: 4,
+        ihl: 5,
+        tos: 0,
+        total_len: total.to_u16(),
+        id: (seq & 0xffff).to_u16(),
+        flags_frag: 0x4000,
+        ttl,
+        proto: PROTO_TCP,
+        checksum: 0,
+        src,
+        dst,
+    }
+    pkt.push_bytes(encode_ipv4(ip))
+    pkt.push_u16_be(src_port)
+    pkt.push_u16_be(dst_port)
+    pkt.push_u32_be(seq)
+    pkt.push_u32_be(0)
+    pkt.push_byte(5 << 4)
+    pkt.push_byte(TCP_SYN)
+    pkt.push_u16_be(65535)
+    pkt.push_u16_be(0)
+    pkt.push_u16_be(0)
+    let csum = tcp_checksum(src, dst, pkt.view_of()[IPV4_MIN_HDR..])
+    pkt.put_u16_be(IPV4_MIN_HDR + 16, csum)
+    std.bytes.Bytes.into_vec(move pkt)
+}
+
+priv fn tcp6_probe_raw(src: btrace.model.Ip, dst: btrace.model.Ip, src_port: u16, dst_port: u16, hop: u8, seq: u32) -> Vec<u8> {
+    let pkt = std.bytes.Bytes.with_capacity(IPV6_HDR + TCP_HDR)
+    let ip = Ipv6 {
+        version: 6,
+        traffic: 0,
+        flow: 0,
+        payload_len: TCP_HDR.to_u16(),
+        next_header: PROTO_TCP,
+        hop_limit: hop,
+        src,
+        dst,
+    }
+    pkt.push_bytes(encode_ipv6(ip))
+    pkt.push_u16_be(src_port)
+    pkt.push_u16_be(dst_port)
+    pkt.push_u32_be(seq)
+    pkt.push_u32_be(0)
+    pkt.push_byte(5 << 4)
+    pkt.push_byte(TCP_SYN)
+    pkt.push_u16_be(65535)
+    pkt.push_u16_be(0)
+    pkt.push_u16_be(0)
+    let csum = tcp6_checksum(src, dst, pkt.view_of()[IPV6_HDR..])
+    pkt.put_u16_be(IPV6_HDR + 16, csum)
+    std.bytes.Bytes.into_vec(move pkt)
 }
 
 /// Build a Paris ICMP Echo probe: constant checksum, varying sequence / probe ID.
@@ -685,4 +862,34 @@ pub fn icmp_flow_invariant(a: [u8], b: [u8]) -> bool {
 /// Transport offset of a dual-stack probe (IPv4 20 or IPv6 40).
 pub fn l4_offset(bytes: [u8]) -> u64 {
     udp_off_of(bytes)
+}
+
+/// True when two TCP probes share the Paris 5-tuple across TTL and sequence numbers.
+pub fn tcp_flow_invariant(a: [u8], b: [u8]) -> bool {
+    let off_a = l4_offset(a)
+    let off_b = l4_offset(b)
+    if a.len() < off_a + TCP_HDR || b.len() < off_b + TCP_HDR {
+        return false
+    }
+    if packet_is_v6(a) != packet_is_v6(b) {
+        return false
+    }
+    if packet_is_v6(a) {
+        let ah = decode_ipv6(a) ?? Ipv6 { version: 0, traffic: 0, flow: 0, payload_len: 0, next_header: 0, hop_limit: 0, src: btrace.model.unspecified(), dst: btrace.model.unspecified() }
+        let bh = decode_ipv6(b) ?? Ipv6 { version: 0, traffic: 0, flow: 0, payload_len: 0, next_header: 0, hop_limit: 0, src: btrace.model.unspecified(), dst: btrace.model.unspecified() }
+        if ah.version != 6 || bh.version != 6 {
+            return false
+        }
+        let at = decode_tcp(a, IPV6_HDR) ?? Tcp { src_port: 0, dst_port: 0, seq: 0, ack: 0, data_off: 0, flags: 0, window: 0, checksum: 1, urgent: 0 }
+        let bt = decode_tcp(b, IPV6_HDR) ?? Tcp { src_port: 1, dst_port: 1, seq: 1, ack: 0, data_off: 0, flags: 0, window: 0, checksum: 2, urgent: 0 }
+        return ah.src == bh.src && ah.dst == bh.dst && ah.next_header == bh.next_header && at.src_port == bt.src_port && at.dst_port == bt.dst_port
+    }
+    let ah = decode_ipv4(a) ?? Ipv4 { version: 0, ihl: 0, tos: 0, total_len: 0, id: 0, flags_frag: 0, ttl: 0, proto: 0, checksum: 0, src: 0, dst: 0 }
+    let bh = decode_ipv4(b) ?? Ipv4 { version: 0, ihl: 0, tos: 0, total_len: 0, id: 0, flags_frag: 0, ttl: 0, proto: 0, checksum: 0, src: 0, dst: 0 }
+    if ah.version != 4 || bh.version != 4 {
+        return false
+    }
+    let at = decode_tcp(a, IPV4_MIN_HDR) ?? Tcp { src_port: 0, dst_port: 0, seq: 0, ack: 0, data_off: 0, flags: 0, window: 0, checksum: 1, urgent: 0 }
+    let bt = decode_tcp(b, IPV4_MIN_HDR) ?? Tcp { src_port: 1, dst_port: 1, seq: 1, ack: 0, data_off: 0, flags: 0, window: 0, checksum: 2, urgent: 0 }
+    ah.src == bh.src && ah.dst == bh.dst && ah.proto == bh.proto && at.src_port == bt.src_port && at.dst_port == bt.dst_port
 }

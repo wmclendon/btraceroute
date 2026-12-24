@@ -186,6 +186,35 @@ test "IPv6 ICMP multi-flow diamond still separates the two branches" {
     }
 }
 
+test "TCP IPv4 Paris multi-flow diamond discovers two paths" {
+    provide { std.sys.Clock.Live, btrace.probe_io.ProbeIo.Fake(btrace.probe_io.fake_shared(diamond_topo(), .Tcp, btrace.model.ipv4(0x0a000401))) } {
+        let cfg = diamond_cfg(6)
+        cfg.proto = .Tcp
+        cfg.dst_port = 80
+        let result = trace_flows(btrace.model.ipv4(0x0a000401), cfg)?
+        assert result.reached
+        assert result.proto is .Tcp
+        assert result.flows[1].src_port == 33436
+        assert result.graph.paths.len() == 2
+        assert result.hops[1].responders.len() == 2
+        assert count_cross_edges(result.graph) == 0
+    }
+}
+
+test "TCP IPv6 Paris multi-flow diamond discovers two paths" {
+    provide { std.sys.Clock.Live, btrace.probe_io.ProbeIo.Fake(btrace.probe_io.fake_shared(diamond_topo_v6(), .Tcp, v6("2001:db8:9::1"))) } {
+        let cfg = diamond_cfg(4)
+        cfg.proto = .Tcp
+        cfg.dst_port = 80
+        let result = trace_flows(v6("2001:db8:9::1"), cfg)?
+        assert result.reached
+        assert result.proto is .Tcp
+        assert result.flows[1].src_port == 33436
+        assert result.graph.paths.len() == 2
+        assert result.hops[1].responders.len() == 2
+    }
+}
+
 test "ICMP multi-flow diamond still separates the two branches" {
     provide { std.sys.Clock.Live, btrace.probe_io.ProbeIo.Fake(btrace.probe_io.fake_shared(diamond_topo(), .Icmp, btrace.model.ipv4(0x0a000401))) } {
         let cfg = diamond_cfg(4)

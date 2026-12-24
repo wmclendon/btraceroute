@@ -26,6 +26,20 @@ priv fn render(trace: btrace.model.Trace, target_name: str, mut cache: btracerou
     render_result(result, target_name, mut cache, view)
 }
 
+priv fn proto_label(result: btrace.engine.TraceResult) -> str {
+    if result.proto is .Icmp {
+        return "ICMP Echo"
+    }
+    if result.proto is .Tcp {
+        let label = "TCP port "
+        label.push_u64(result.config.dst_port.to_u64())
+        label.push(", ")
+        label.push(if btrace.model.is_v6(result.target) { "IPv6" } else { "IPv4" })
+        return label
+    }
+    "UDP"
+}
+
 /// Render the merged hop table, ECMP path breakdown, and topology callouts.
 pub fn render_result(result: btrace.engine.TraceResult, target_name: str, mut cache: btraceroute.rdns.Cache, view: View) -> str needs { btraceroute.rdns.NameSys } {
     let color = view_color(view)
@@ -36,7 +50,7 @@ pub fn render_result(result: btrace.engine.TraceResult, target_name: str, mut ca
     out.push(" (")
     out.push(btrace.model.ip_text(result.target))
     out.push("), ")
-    out.push(if result.proto is .Icmp { "ICMP Echo" } else { "UDP" })
+    out.push(proto_label(result))
     out.push(", ")
     out.push_u64(result.flows.len())
     out.push(if result.flows.len() == 1 { " flow" } else { " flows" })
