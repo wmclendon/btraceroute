@@ -1,7 +1,7 @@
 namespace btrace
 
-/// Library version. Matches the `0.1.0-alpha.1` CLI release.
-pub const VERSION: str = "0.1.0-alpha.1"
+/// Library version. Matches the `0.1.0-alpha.2` CLI release.
+pub const VERSION: str = "0.1.0-alpha.2"
 
 /// Default first TTL.
 pub const DEFAULT_FIRST_TTL: u8 = 1
@@ -17,3 +17,12 @@ pub const DEFAULT_WAIT_MS: u64 = 1000
 
 /// Default UDP destination port for Paris probes.
 pub const DEFAULT_UDP_PORT: u16 = 33434
+
+/// Default Paris flow count. `--flows 1` keeps Phase 1 single-flow behavior.
+pub const DEFAULT_FLOWS: u64 = 6
+
+/// Hard cap on Paris flows, including MDA expansion.
+pub const DEFAULT_MAX_FLOWS: u64 = 32
+
+/// Default MDA confidence percentage.
+pub const DEFAULT_MDA_CONFIDENCE: u64 = 95

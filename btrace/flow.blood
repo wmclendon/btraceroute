@@ -1,0 +1,58 @@
+namespace btrace.flow
+
+/// Deterministic Paris identifiers for one ECMP flow.
+@derive(Copy, Eq, Show, std.Json)
+pub struct FlowKey {
+    pub id: u64
+    pub src_port: u16
+    pub dst_port: u16
+    pub ident: u16
+}
+
+/// Assign a distinct Paris 5-tuple / ICMP identifier to `flow_id`.
+/// Flow 0 keeps the Phase 1 ports and ICMP ident so `--flows 1` matches a single-flow trace.
+pub fn key(cfg: btrace.model.Config, flow_id: u64) -> FlowKey {
+    let bump = flow_id.to_u16()
+    FlowKey {
+        id: flow_id,
+        src_port: cfg.src_port,
+        dst_port: cfg.dst_port + bump,
+        ident: cfg.ident + bump,
+    }
+}
+
+/// Paris UDP flow for `flow_id`, with a constant checksum for that 5-tuple.
+pub fn udp(src: u32, dest: u32, cfg: btrace.model.Config, flow_id: u64) -> btrace.packet.UdpFlow {
+    let k = key(cfg, flow_id)
+    btrace.packet.udp_flow(src, dest, k.src_port, k.dst_port)
+}
+
+/// Paris ICMP Echo flow for `flow_id`, with a constant checksum for that identifier.
+pub fn icmp(src: u32, dest: u32, cfg: btrace.model.Config, flow_id: u64) -> btrace.packet.IcmpFlow {
+    let k = key(cfg, flow_id)
+    btrace.packet.icmp_flow(src, dest, k.ident)
+}
+
+/// Recover a UDP flow id from a destination port assigned by `key`.
+pub fn udp_id(cfg: btrace.model.Config, dst_port: u16) -> u64 {
+    if dst_port < cfg.dst_port {
+        0
+    } else {
+        (dst_port - cfg.dst_port).to_u64()
+    }
+}
+
+/// Recover an ICMP flow id from an identifier assigned by `key`.
+pub fn icmp_id(cfg: btrace.model.Config, ident: u16) -> u64 {
+    if ident < cfg.ident {
+        0
+    } else {
+        (ident - cfg.ident).to_u64()
+    }
+}
+
+/// Unique probe id / ICMP sequence for `(flow, ttl, probe index)`.
+pub fn probe_id(flow_id: u64, ttl: u8, idx: u64, probes: u64) -> u16 {
+    let n = flow_id * 256 + (ttl.to_u64() - 1) * probes + idx + 1
+    n.to_u16()
+}

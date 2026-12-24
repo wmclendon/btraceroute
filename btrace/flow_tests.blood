@@ -1,0 +1,43 @@
+namespace btrace.flow
+
+test "flow 0 keeps Phase 1 Paris ports and ICMP ident" {
+    let cfg = btrace.model.Config.default()
+    let k = key(cfg, 0)
+    assert k.src_port == 33435
+    assert k.dst_port == 33434
+    assert k.ident == 0xb100
+}
+
+test "successive flows get distinct deterministic Paris identifiers" {
+    let cfg = btrace.model.Config.default()
+    let a = key(cfg, 0)
+    let b = key(cfg, 1)
+    let c = key(cfg, 5)
+    assert a.dst_port != b.dst_port
+    assert b.dst_port != c.dst_port
+    assert a.ident != b.ident
+    assert udp_id(cfg, b.dst_port) == 1
+    assert icmp_id(cfg, c.ident) == 5
+}
+
+test "Paris UDP checksum stays constant inside a flow and differs across flows" {
+    let cfg = btrace.model.Config.default()
+    let f0 = udp(0x0a000001, 0x08080808, cfg, 0)
+    let f1 = udp(0x0a000001, 0x08080808, cfg, 1)
+    let a = btrace.packet.udp_probe(f0, 1, 1, 16)
+    let b = btrace.packet.udp_probe(f0, 4, 9, 16)
+    let c = btrace.packet.udp_probe(f1, 1, 1, 16)
+    assert btrace.packet.udp_flow_invariant(a, b)
+    assert !btrace.packet.udp_flow_invariant(a, c)
+}
+
+test "Paris ICMP checksum stays constant inside a flow and differs across flows" {
+    let cfg = btrace.model.Config.default()
+    let f0 = icmp(0x0a000001, 0x01010101, cfg, 0)
+    let f1 = icmp(0x0a000001, 0x01010101, cfg, 1)
+    let a = btrace.packet.icmp_probe(f0, 1, 1, 16)
+    let b = btrace.packet.icmp_probe(f0, 3, 7, 16)
+    let c = btrace.packet.icmp_probe(f1, 1, 1, 16)
+    assert btrace.packet.icmp_flow_invariant(a, b)
+    assert !btrace.packet.icmp_flow_invariant(a, c)
+}

@@ -14,6 +14,8 @@ pub struct Reply {
 }
 
 /// One scripted hop for `ProbeIo.Fake`.
+/// `any_flow` (default) applies the hop to every Paris flow. Set `any_flow: false`
+/// and `flow_id` to steer one ECMP branch.
 @derive(Copy, Eq, Show)
 pub struct ScriptHop {
     pub ttl: u8
@@ -22,6 +24,8 @@ pub struct ScriptHop {
     pub kind: btrace.model.HopKind
     pub code: u8
     pub drop_mask: u64
+    pub flow_id: u64 = 0
+    pub any_flow: bool = true
 }
 
 /// Scripted topology replayed without raw sockets.
@@ -233,9 +237,27 @@ pub layer ProbeIo.Live(dest: u32, move state: Shared<Mutex<LiveState>>): ProbeIo
     }
 }
 
-priv fn find_hop(topo: Topology, ttl: u8) -> Option<ScriptHop> {
+priv fn packet_flow_id(proto: btrace.model.Proto, packet: [u8]) -> u64 {
+    if packet.len() < 28 {
+        return 0
+    }
+    if proto is .Udp {
+        let dport = std.bytes.load_u16_be(packet, 22)
+        if dport < btrace.DEFAULT_UDP_PORT { 0 } else { (dport - btrace.DEFAULT_UDP_PORT).to_u64() }
+    } else {
+        let ident = std.bytes.load_u16_be(packet, 24)
+        if ident < 0xb100 { 0 } else { (ident - 0xb100).to_u64() }
+    }
+}
+
+priv fn find_hop(topo: Topology, ttl: u8, flow_id: u64) -> Option<ScriptHop> {
     for hop in topo.hops {
-        if hop.ttl == ttl {
+        if hop.ttl == ttl && !hop.any_flow && hop.flow_id == flow_id {
+            return .Some(hop)
+        }
+    }
+    for hop in topo.hops {
+        if hop.ttl == ttl && hop.any_flow {
             return .Some(hop)
         }
     }
@@ -277,7 +299,8 @@ priv fn fake_send(state: Shared<Mutex<FakeState>>, ttl: u8, packet: [u8]) {
 
 priv fn fake_recv(state: Shared<Mutex<FakeState>>) -> Option<Reply> {
     Shared.with_mutex(state) { mut fake =>
-        let hop = find_hop(fake.topo, fake.last_ttl) ?? ScriptHop { ttl: fake.last_ttl, addr: 0, rtt_ns: 0, kind: .Silent, code: 0, drop_mask: 0xffff }
+        let flow_id = packet_flow_id(fake.proto, fake.last_packet)
+        let hop = find_hop(fake.topo, fake.last_ttl, flow_id) ?? ScriptHop { ttl: fake.last_ttl, addr: 0, rtt_ns: 0, kind: .Silent, code: 0, drop_mask: 0xffff, flow_id, any_flow: true }
         let seq = if fake.last_seq == 0 { 1 } else { fake.last_seq }
         let bit: u64 = 1 << ((seq - 1) % 16).to_u64()
         if hop.kind is .Silent || (hop.drop_mask & bit) != 0 {
@@ -285,7 +308,10 @@ priv fn fake_recv(state: Shared<Mutex<FakeState>>) -> Option<Reply> {
         } else {
             let bytes = if hop.kind is .Destination {
                 if fake.proto is .Icmp {
-                    btrace.icmp.craft_echo_reply(fake.flow_icmp, fake.last_seq)
+                    let ident = if fake.last_packet.len() >= 26 { std.bytes.load_u16_be(fake.last_packet, 24) } else { fake.flow_icmp.ident }
+                    let dest = if fake.last_packet.len() >= 20 { std.bytes.load_u32_be(fake.last_packet, 16) } else { fake.flow_icmp.dst }
+                    let flow = btrace.packet.icmp_flow(fake.src, dest, ident)
+                    btrace.icmp.craft_echo_reply(flow, fake.last_seq)
                 } else {
                     btrace.icmp.craft_unreach(hop.addr, fake.last_packet, 3)
                 }

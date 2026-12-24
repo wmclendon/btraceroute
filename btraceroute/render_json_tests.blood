@@ -1,0 +1,35 @@
+namespace btraceroute.render_json
+
+test "JSON output round-trips target, hops, flows, and the path graph" {
+    let hops: Vec<btrace.probe_io.ScriptHop> = []
+    hops.push(btrace.probe_io.ScriptHop { ttl: 1, addr: 0x0a000001, rtt_ns: 1_000_000, kind: .TimeExceeded, code: 0, drop_mask: 0 })
+    hops.push(btrace.probe_io.ScriptHop { ttl: 2, addr: 0x08080808, rtt_ns: 4_000_000, kind: .Destination, code: 3, drop_mask: 0 })
+    let topo = btrace.probe_io.Topology { src: 0x0a000002, hops }
+    let cfg = btrace.model.Config.default()
+    cfg.flows = 2
+    cfg.max_ttl = 4
+    cfg.probes = 1
+    cfg.wait_ns = 1_000_000
+    provide { std.sys.Clock.Live, btrace.probe_io.ProbeIo.Fake(btrace.probe_io.fake_shared(topo, .Udp, 0x08080808)), btraceroute.rdns.NameSys } {
+        let result = btrace.engine.trace_flows(0x08080808, cfg)?
+        let cache = btraceroute.rdns.Cache.new()
+        let text = render(move result, "dns.google", mut cache, false)
+        assert text.contains("\"target\"")
+        assert text.contains("dns.google")
+        assert text.contains("\"graph\"")
+        assert text.contains("\"paths\"")
+        let doc = decode(text)?
+        assert doc.target == "dns.google"
+        assert doc.target_ip == "8.8.8.8"
+        assert doc.reached
+        assert doc.flows.len() == 2
+        assert doc.hops.len() == 2
+        assert doc.graph.nodes.len() >= 3
+        assert doc.graph.paths.len() >= 1
+        let again = std.json.encode_pretty(doc)
+        let doc2 = decode(again)?
+        assert doc2.flows.len() == doc.flows.len()
+        assert doc2.graph.paths.len() == doc.graph.paths.len()
+        assert doc2.config.flows == 2
+    }
+}

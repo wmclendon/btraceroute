@@ -1,14 +1,14 @@
 namespace btrace.model
 
 /// Probe transport used by a trace.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Json)
 pub enum Proto {
     Udp
     Icmp
 }
 
 /// How a hop answered, if it answered.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Json)
 pub enum HopKind {
     Silent
     TimeExceeded
@@ -17,7 +17,7 @@ pub enum HopKind {
 }
 
 /// One probe outcome.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Json)
 pub struct ProbeResult {
     pub probe_idx: u64
     pub replied: bool
@@ -28,6 +28,7 @@ pub struct ProbeResult {
 }
 
 /// Aggregated results for one TTL.
+@derive(std.Json)
 pub struct Hop {
     pub ttl: u8
     pub probes: Vec<ProbeResult>
@@ -36,11 +37,49 @@ pub struct Hop {
 }
 
 /// Full single-flow trace.
+@derive(std.Json)
 pub struct Trace {
     pub target: u32
     pub proto: Proto
     pub hops: Vec<Hop>
     pub reached: bool
+}
+
+/// One Paris flow and the hop sequence it observed.
+@derive(std.Json)
+pub struct FlowTrace {
+    pub flow_id: u64
+    pub src_port: u16
+    pub dst_port: u16
+    pub ident: u16
+    pub hops: Vec<Hop>
+    pub reached: bool
+}
+
+/// One responder aggregated across flows at a TTL.
+@derive(std.Json)
+pub struct Responder {
+    pub addr: u32
+    pub kind: HopKind
+    pub flows: Vec<u64>
+    pub sent: u64
+    pub recv: u64
+    pub loss_pct: f64
+    pub min_ns: u64
+    pub avg_ns: u64
+    pub max_ns: u64
+}
+
+/// Merged per-TTL view across every Paris flow.
+@derive(std.Json)
+pub struct MergedHop {
+    pub ttl: u8
+    pub responders: Vec<Responder>
+    pub silent_flows: Vec<u64>
+    pub sent: u64
+    pub recv: u64
+    pub loss_pct: f64
+    pub branch: bool
 }
 
 /// CLI/config validation failure.
@@ -49,10 +88,11 @@ pub enum ConfigError {
     BadProto
     BadTtl
     BadProbes
+    BadFlows
 }
 
-/// Trace configuration for the Phase 1 engine.
-@derive(Copy, Eq, Show)
+/// Trace configuration for the Paris engine.
+@derive(Copy, Eq, Show, std.Json)
 pub struct Config {
     pub proto: Proto
     pub first_ttl: u8
@@ -63,9 +103,12 @@ pub struct Config {
     pub dst_port: u16
     pub ident: u16
     pub payload_len: u64
+    pub flows: u64 = 6
+    pub mda: bool = false
+    pub max_flows: u64 = 32
 }
 
-/// Default Phase 1 configuration.
+/// Default engine configuration. Six Paris flows fan out across ECMP.
 pub fn Config.default() -> Config {
     Config {
         proto: .Udp,
@@ -77,6 +120,9 @@ pub fn Config.default() -> Config {
         dst_port: btrace.DEFAULT_UDP_PORT,
         ident: 0xb100,
         payload_len: 16,
+        flows: btrace.DEFAULT_FLOWS,
+        mda: false,
+        max_flows: btrace.DEFAULT_MAX_FLOWS,
     }
 }
 
