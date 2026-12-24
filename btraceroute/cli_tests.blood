@@ -36,9 +36,24 @@ test "CLI parses proto, TTL, probes, wait, flows, MDA, DNS, JSON, and color flag
 }
 
 test "CLI rejects an unknown protocol" {
-    let a = parse(["--proto", "tcp", "127.0.0.1"])?
+    let a = parse(["--proto", "sctp", "127.0.0.1"])?
     let cfg = try to_config(a)
     assert cfg.is_err()
+}
+
+test "CLI --proto tcp defaults to port 80 and keeps UDP port 33434" {
+    let tcp = parse(["--proto", "tcp", "127.0.0.1"])?
+    let tcp_cfg = to_config(tcp)?
+    assert tcp_cfg.proto is .Tcp
+    assert tcp_cfg.dst_port == 80
+    assert tcp_cfg.src_port == 33435
+    let udp = parse(["127.0.0.1"])?
+    let udp_cfg = to_config(udp)?
+    assert udp_cfg.proto is .Udp
+    assert udp_cfg.dst_port == 33434
+    let custom = parse(["--proto", "tcp", "-p", "443", "127.0.0.1"])?
+    let custom_cfg = to_config(custom)?
+    assert custom_cfg.dst_port == 443
 }
 
 test "CLI rejects --flows 0" {

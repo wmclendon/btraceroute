@@ -31,5 +31,31 @@ test "JSON output round-trips target, hops, flows, and the path graph" {
         assert doc2.flows.len() == doc.flows.len()
         assert doc2.graph.paths.len() == doc.graph.paths.len()
         assert doc2.config.flows == 2
+        assert doc.proto == "udp"
+        assert doc.port == 33434
+    }
+}
+
+test "TCP JSON output records proto tcp and destination port" {
+    let hops: Vec<btrace.probe_io.ScriptHop> = []
+    hops.push(btrace.probe_io.ScriptHop { ttl: 1, addr: btrace.model.ipv4(0x0a000001), rtt_ns: 1_000_000, kind: .TimeExceeded, code: 0, drop_mask: 0 })
+    hops.push(btrace.probe_io.ScriptHop { ttl: 2, addr: btrace.model.ipv4(0x08080808), rtt_ns: 4_000_000, kind: .Destination, code: 0, drop_mask: 0 })
+    let topo = btrace.probe_io.Topology { src: btrace.model.ipv4(0x0a000002), hops }
+    let cfg = btrace.model.Config.default()
+    cfg.proto = .Tcp
+    cfg.dst_port = 80
+    cfg.flows = 2
+    cfg.max_ttl = 4
+    cfg.probes = 1
+    cfg.wait_ns = 1_000_000
+    provide { std.sys.Clock.Live, btrace.probe_io.ProbeIo.Fake(btrace.probe_io.fake_shared(topo, .Tcp, btrace.model.ipv4(0x08080808))), btraceroute.rdns.NameSys } {
+        let result = btrace.engine.trace_flows(btrace.model.ipv4(0x08080808), cfg)?
+        let cache = btraceroute.rdns.Cache.new()
+        let text = render(move result, "tcp.test", mut cache, false)
+        assert text.contains("\"proto\": \"tcp\"")
+        let doc = decode(text)?
+        assert doc.proto == "tcp"
+        assert doc.port == 80
+        assert doc.reached
     }
 }

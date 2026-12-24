@@ -15,6 +15,9 @@ pub const IPPROTO_IP: i32 = 0
 /// UDP protocol number.
 pub const IPPROTO_UDP: i32 = 17
 
+/// TCP protocol number.
+pub const IPPROTO_TCP: i32 = 6
+
 /// IPv6 socket option level.
 pub const IPPROTO_IPV6: i32 = 41
 

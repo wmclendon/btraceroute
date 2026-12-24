@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.0-alpha.5 — 2026-12-24
+
+Dual-stack Paris TCP SYN probes (`--proto tcp`).
+
+- 20-byte TCP SYN codec for IPv4 and IPv6 with RFC 1071 checksums over the TCP pseudo-header (protocol 6).
+- Paris TCP flows keep a constant 5-tuple: destination port stays `--port` / `-p` (default 80) and each flow uses a distinct source port. Probe identity is packed into the TCP sequence number with a magic tag because ICMP quotes only the first 8 TCP bytes.
+- Live traces open raw TCP receive sockets beside the existing ICMP/ICMPv6 sockets. Intermediate hops match Time Exceeded quotes; the destination matches SYN-ACK, RST/RST-ACK, or ICMP unreachable.
+- Because the raw SYN bypasses the kernel TCP state machine, a SYN-ACK to an unbound ephemeral port makes the host kernel emit an RST. That tears down the half-open connection on the target. The receive loop ignores outbound SYNs, those kernel RSTs, and unrelated TCP traffic.
+- Text, JSON, Unicode/ASCII graphs, and blood-drop PNG headers show `TCP`, the destination port, and IPv4/IPv6. JSON records `proto: "tcp"` and `port`.
+- UDP keeps the default destination port 33434. `--proto tcp` defaults to port 80.
+- Rootless tests cover TCP checksum vectors, 5-tuple constancy, ICMP quote matching, SYN-ACK/RST matching, and Fake IPv4/IPv6 TCP ECMP diamonds.
+
 ## 0.1.0-alpha.4 — 2026-12-24
 
 Inline blood-drop visualization for Ghostty, Kitty, WezTerm, and iTerm2, with a rich Unicode fallback.

@@ -23,6 +23,7 @@ test "Linux and macOS socket constants stay isolated" {
     assert IPPROTO_IPV6 == 41
     assert IPPROTO_ICMPV6 == 58
     assert IPPROTO_UDP == 17
+    assert IPPROTO_TCP == 6
 }
 
 test "privilege hint names the current platform remedy" {

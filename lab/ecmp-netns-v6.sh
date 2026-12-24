@@ -116,3 +116,5 @@ echo "=== btraceroute -6 --flows 6 ==="
 ip netns exec "$NS_SRC" "$BIN" -6 --flows 6 --probes 3 --wait 500 --max-ttl 8 -n --plain fd00:9::1
 echo "=== btraceroute -6 --flows 6 --json ==="
 ip netns exec "$NS_SRC" "$BIN" -6 --flows 6 --probes 3 --wait 500 --max-ttl 8 -n --json fd00:9::1 | head -40
+echo "=== btraceroute -6 --proto tcp --flows 6 ==="
+ip netns exec "$NS_SRC" "$BIN" -6 --proto tcp -p 80 --flows 6 --probes 3 --wait 500 --max-ttl 8 -n --plain fd00:9::1

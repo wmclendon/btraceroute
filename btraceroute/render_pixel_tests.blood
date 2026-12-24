@@ -104,3 +104,44 @@ test "IPv6 ECMP diamond PNG stays large enough for long addresses" {
         assert png_magic(png)
     }
 }
+
+test "TCP ECMP diamond PNG renders for IPv4 and IPv6" {
+    let hops: Vec<btrace.probe_io.ScriptHop> = []
+    hops.push(hop(1, btrace.model.ipv4(0x0a000001), .TimeExceeded))
+    hops.push(flow_hop(2, 0, btrace.model.ipv4(0x0a000101), .TimeExceeded, 0, 2_000_000))
+    hops.push(flow_hop(2, 1, btrace.model.ipv4(0x0a000201), .TimeExceeded, 0, 2_000_000))
+    hops.push(hop(3, btrace.model.ipv4(0x0a000401), .Destination))
+    let topo = btrace.probe_io.Topology { src: btrace.model.ipv4(0x0a000002), hops }
+    let cfg = btrace.model.Config.default()
+    cfg.proto = .Tcp
+    cfg.dst_port = 80
+    cfg.flows = 2
+    cfg.max_ttl = 6
+    cfg.probes = 1
+    cfg.wait_ns = 1_000_000
+    provide { std.sys.Clock.Live, btrace.probe_io.ProbeIo.Fake(btrace.probe_io.fake_shared(topo, .Tcp, btrace.model.ipv4(0x0a000401))), btraceroute.rdns.NameSys } {
+        let result = btrace.engine.trace_flows(btrace.model.ipv4(0x0a000401), cfg)?
+        let cache = btraceroute.rdns.Cache.new()
+        let png = render_png(result, "tcp.diamond", mut cache, false)
+        assert png_magic(png)
+    }
+    let hops6: Vec<btrace.probe_io.ScriptHop> = []
+    hops6.push(hop(1, v6("2001:db8:1::1"), .TimeExceeded))
+    hops6.push(flow_hop(2, 0, v6("2001:db8:2::1"), .TimeExceeded, 0, 2_000_000))
+    hops6.push(flow_hop(2, 1, v6("2001:db8:3::1"), .TimeExceeded, 0, 2_000_000))
+    hops6.push(hop(3, v6("2001:db8:9::1"), .Destination))
+    let topo6 = btrace.probe_io.Topology { src: v6("2001:db8:1::2"), hops: hops6 }
+    let cfg6 = btrace.model.Config.default()
+    cfg6.proto = .Tcp
+    cfg6.dst_port = 80
+    cfg6.flows = 2
+    cfg6.max_ttl = 6
+    cfg6.probes = 1
+    cfg6.wait_ns = 1_000_000
+    provide { std.sys.Clock.Live, btrace.probe_io.ProbeIo.Fake(btrace.probe_io.fake_shared(topo6, .Tcp, v6("2001:db8:9::1"))), btraceroute.rdns.NameSys } {
+        let result = btrace.engine.trace_flows(v6("2001:db8:9::1"), cfg6)?
+        let cache = btraceroute.rdns.Cache.new()
+        let png = render_png(result, "tcp.v6", mut cache, false)
+        assert png_magic(png)
+    }
+}

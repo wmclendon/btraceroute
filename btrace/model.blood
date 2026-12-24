@@ -5,6 +5,7 @@ namespace btrace.model
 pub enum Proto {
     Udp
     Icmp
+    Tcp
 }
 
 /// Dual-stack IP address. IPv4 uses host-order `bits`; IPv6 uses two big-endian words.

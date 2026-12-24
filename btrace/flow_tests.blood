@@ -31,6 +31,26 @@ test "Paris UDP checksum stays constant inside a flow and differs across flows" 
     assert !btrace.packet.udp_flow_invariant(a, c)
 }
 
+test "TCP flows keep a constant destination port and vary the source port" {
+    let cfg = btrace.model.Config.default()
+    cfg.proto = .Tcp
+    cfg.dst_port = 80
+    let a = key(cfg, 0)
+    let b = key(cfg, 1)
+    assert a.src_port == 33435
+    assert a.dst_port == 80
+    assert b.src_port == 33436
+    assert b.dst_port == 80
+    assert tcp_id(cfg, b.src_port) == 1
+    let f0 = tcp(btrace.model.ipv4(0x0a000001), btrace.model.ipv4(0x08080808), cfg, 0)
+    let f1 = tcp(btrace.model.ipv4(0x0a000001), btrace.model.ipv4(0x08080808), cfg, 1)
+    let p0 = btrace.packet.tcp_probe(f0, 1, btrace.packet.tcp_seq(0, 1, 0))
+    let p0b = btrace.packet.tcp_probe(f0, 5, btrace.packet.tcp_seq(0, 5, 2))
+    let p1 = btrace.packet.tcp_probe(f1, 1, btrace.packet.tcp_seq(1, 1, 0))
+    assert btrace.packet.tcp_flow_invariant(p0, p0b)
+    assert !btrace.packet.tcp_flow_invariant(p0, p1)
+}
+
 test "Paris ICMP checksum stays constant inside a flow and differs across flows" {
     let cfg = btrace.model.Config.default()
     let f0 = icmp(btrace.model.ipv4(0x0a000001), btrace.model.ipv4(0x01010101), cfg, 0)

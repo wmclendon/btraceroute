@@ -7,6 +7,7 @@ pub struct Document {
     pub target_ip: str
     pub src: str
     pub proto: str
+    pub port: u16
     pub reached: bool
     pub config: btrace.model.Config
     pub hops: Vec<btrace.model.MergedHop>
@@ -15,7 +16,7 @@ pub struct Document {
 }
 
 priv fn proto_text(proto: btrace.model.Proto) -> str {
-    if proto is .Icmp { "icmp" } else { "udp" }
+    if proto is .Icmp { "icmp" } else if proto is .Tcp { "tcp" } else { "udp" }
 }
 
 /// Fill reverse-DNS names on graph nodes when lookups are enabled.
@@ -44,6 +45,7 @@ pub fn render(move result: btrace.engine.TraceResult, target_name: str, mut cach
         target_ip: btrace.model.ip_text(filled.target),
         src: btrace.model.ip_text(filled.src),
         proto: proto_text(filled.proto),
+        port: filled.config.dst_port,
         reached: filled.reached,
         config: filled.config,
         hops: filled.hops.clone(),

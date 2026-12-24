@@ -62,6 +62,44 @@ test "Fake ICMP trace reaches the destination with Echo Replies" {
     }
 }
 
+test "Fake TCP trace stops at a SYN-ACK destination reply" {
+    let hops: Vec<btrace.probe_io.ScriptHop> = []
+    hops.push(btrace.probe_io.ScriptHop { ttl: 1, addr: btrace.model.ipv4(0x0a000001), rtt_ns: 900_000, kind: .TimeExceeded, code: 0, drop_mask: 0 })
+    hops.push(btrace.probe_io.ScriptHop { ttl: 2, addr: btrace.model.ipv4(0x08080808), rtt_ns: 4_000_000, kind: .Destination, code: 0, drop_mask: 0 })
+    let topo = btrace.probe_io.Topology { src: btrace.model.ipv4(0x0a000002), hops }
+    let cfg = btrace.model.Config.default()
+    cfg.proto = .Tcp
+    cfg.dst_port = 80
+    cfg.max_ttl = 6
+    cfg.probes = 2
+    cfg.wait_ns = 1_000_000
+    provide { std.sys.Clock.Live, btrace.probe_io.ProbeIo.Fake(btrace.probe_io.fake_shared(topo, .Tcp, btrace.model.ipv4(0x08080808))) } {
+        let result = trace(btrace.model.ipv4(0x08080808), cfg)?
+        assert result.reached
+        assert result.hops.len() == 2
+        assert result.hops[1].kind is .Destination
+        assert result.hops[1].addr == btrace.model.ipv4(0x08080808)
+    }
+}
+
+test "Fake TCP closed port stops at an RST destination reply" {
+    let hops: Vec<btrace.probe_io.ScriptHop> = []
+    hops.push(btrace.probe_io.ScriptHop { ttl: 1, addr: btrace.model.ipv4(0x7f000001), rtt_ns: 200_000, kind: .Destination, code: 1, drop_mask: 0 })
+    let topo = btrace.probe_io.Topology { src: btrace.model.ipv4(0x7f000001), hops }
+    let cfg = btrace.model.Config.default()
+    cfg.proto = .Tcp
+    cfg.dst_port = 80
+    cfg.max_ttl = 3
+    cfg.probes = 1
+    cfg.flows = 1
+    cfg.wait_ns = 1_000_000
+    provide { std.sys.Clock.Live, btrace.probe_io.ProbeIo.Fake(btrace.probe_io.fake_shared(topo, .Tcp, btrace.model.ipv4(0x7f000001))) } {
+        let result = trace(btrace.model.ipv4(0x7f000001), cfg)?
+        assert result.reached
+        assert result.hops[0].kind is .Destination
+    }
+}
+
 test "Fake UDP hop can drop selected probes" {
     let hops: Vec<btrace.probe_io.ScriptHop> = []
     hops.push(btrace.probe_io.ScriptHop { ttl: 1, addr: btrace.model.ipv4(0x08080808), rtt_ns: 2_000_000, kind: .Destination, code: 3, drop_mask: 0b010 })

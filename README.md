@@ -1,6 +1,6 @@
 # btraceroute
 
-Paris traceroute in Blood. Dual-stack IPv4 and IPv6, multi-flow ECMP discovery, a path DAG, and a live Blood-motif visualization. Ghostty, Kitty, and WezTerm get inline PNG blood-drop graphs; older terminals fall back to a rich Unicode graph. `--text` / `--plain` keep the merged hop table, and `--json` writes the same document for both families.
+Paris traceroute in Blood. Dual-stack IPv4 and IPv6, multi-flow ECMP discovery, UDP, ICMP Echo, and TCP SYN probes, a path DAG, and a live Blood-motif visualization. Ghostty, Kitty, and WezTerm get inline PNG blood-drop graphs; older terminals fall back to a rich Unicode graph. `--text` / `--plain` keep the merged hop table, and `--json` writes the same document for both families.
 
 Pinned toolchain: **Blood 0.0.22**. Supported hosts: **Linux** and **macOS**.
 
@@ -52,6 +52,8 @@ If the process cannot open a raw socket, `btraceroute` prints the platform remed
 ./bin/btraceroute <target>
 ./bin/btraceroute -6 ::1
 ./bin/btraceroute --flows 6 --proto icmp --max-ttl 16 --probes 3 --wait 1000 1.1.1.1
+./bin/btraceroute --proto tcp -p 80 --text -n 127.0.0.1
+./bin/btraceroute --proto tcp -6 -p 80 --text -n ::1
 ./bin/btraceroute --flows 1 -n --plain 8.8.8.8
 ./bin/btraceroute --flows 6 --mda --json 1.1.1.1
 ./bin/btraceroute --ascii --flows 6 2001:db8::1
@@ -61,7 +63,8 @@ If the process cannot open a raw socket, `btraceroute` prints the platform remed
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--proto udp\|icmp` | `udp` | Probe protocol |
+| `--proto udp\|icmp\|tcp` | `udp` | Probe protocol |
+| `-p`, `--port` | `33434` UDP, `80` TCP | Destination port. Ignored for ICMP Echo |
 | `--first-ttl` | `1` | First TTL |
 | `--max-ttl` | `30` | Last TTL |
 | `--probes` | `3` | Probes per hop |
@@ -79,12 +82,14 @@ If the process cannot open a raw socket, `btraceroute` prints the platform remed
 | `--snapshot` | off | Write the blood-drop PNG graph to `FILE` |
 | `--no-color` | auto | Disable ANSI color |
 | `--color` | auto | Force ANSI color |
-| `--version` | | Print `0.1.0-alpha.4` |
+| `--version` | | Print `0.1.0-alpha.5` |
 | `--help` | | Print usage |
 
 When neither `-4` nor `-6` is passed, a literal address selects its family and a hostname uses the first matching `std.sys.Dns.resolve` result.
 
-Each flow keeps a constant Paris identifier: UDP uses a distinct destination port and checksum, ICMP Echo uses a distinct identifier and checksum. Flow 0 keeps the Phase 1 ports (`33435` → `33434`) and ICMP ident `0xb100`. IPv6 Paris probes adjust payload bytes so the UDP or ICMPv6 checksum stays constant across TTL.
+Each flow keeps a constant Paris identifier: UDP uses a distinct destination port and checksum, ICMP Echo uses a distinct identifier and checksum, and TCP SYN uses a distinct source port with a constant destination port. Flow 0 keeps the Phase 1 ports (`33435` → `33434`) and ICMP ident `0xb100`. TCP flow 0 uses `33435` → `80` unless `-p` / `--port` is set. IPv6 Paris probes adjust payload bytes so the UDP or ICMPv6 checksum stays constant across TTL. TCP checksums are recomputed per probe because the sequence number carries `(flow, ttl, probe)`.
+
+TCP intermediate hops still answer with ICMP or ICMPv6 Time Exceeded quoting the first 8 TCP bytes. The destination answers with SYN-ACK (open port) or RST / RST-ACK (closed port). ICMP Destination Unreachable remains a terminal reply. The raw SYN bypasses the host TCP state machine, so a SYN-ACK to the unbound source port makes the kernel emit an RST and clears the half-open connection on the target. `btraceroute` ignores its own outbound SYNs, those kernel RSTs, and unrelated TCP traffic.
 
 `--mda` starts from `--flows` and adds flows until every hop satisfies the 95% MDA table (`n=2 → 6`, `n=3 → 11`, `n=4 → 16`, `n=5 → 21`, …), capped at 32 flows.
 
@@ -171,7 +176,7 @@ A hop that never answers prints `*`. When several responders appear at one TTL, 
 
 ## Layout
 
-- `btrace/` — dual-stack packet encode/decode, Paris checksums, multi-flow identifiers, MDA stopping rule, ICMP/ICMPv6 quote matching, platform socket constants, live and fake probe I/O, single-flow and multi-flow engines, path DAG
+- `btrace/` — dual-stack packet encode/decode, Paris checksums, multi-flow identifiers, MDA stopping rule, ICMP/ICMPv6 quote matching, TCP SYN encode and reply matching, platform socket constants, live and fake probe I/O, single-flow and multi-flow engines, path DAG
 - `btraceroute/` — CLI, reverse DNS, text renderer, JSON renderer, Unicode graph renderer, pixel blood-drop renderer, Kitty/iTerm2 transport, live TTY redraw
 - `lab/ecmp-netns.sh` — Linux network-namespace IPv4 ECMP diamond
 - `lab/ecmp-netns-v6.sh` — Linux network-namespace IPv6 ECMP diamond

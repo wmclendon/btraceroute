@@ -1,0 +1,247 @@
+namespace btrace.tcp
+
+/// Why an incoming TCP datagram could not be parsed.
+@derive(Copy, Eq, Show)
+pub enum TcpError {
+    TooShort
+    NotTcp
+}
+
+/// Parsed TCP segment from a raw TCP socket or a Fake reply.
+@derive(Copy, Eq, Show)
+pub struct Incoming {
+    pub src: btrace.model.Ip
+    pub dst: btrace.model.Ip
+    pub src_port: u16
+    pub dst_port: u16
+    pub seq: u32
+    pub ack: u32
+    pub flags: u8
+}
+
+/// True when `bytes` looks like IPv4+TCP, IPv6+TCP, or a bare TCP header.
+/// Bare IPv6 TCP can start with any source-port byte, including `0x4*` / `0x6*`,
+/// so IP classification requires a plausible header rather than the version nibble alone.
+pub fn looks_like_tcp(bytes: [u8]) -> bool {
+    if bytes.len() >= btrace.packet.IPV4_MIN_HDR + btrace.packet.TCP_HDR && (bytes[0] >> 4) == 4 {
+        let ip = btrace.packet.decode_ipv4(bytes) catch {
+            btrace.packet.PacketError.TooShort | btrace.packet.PacketError.BadVersion | btrace.packet.PacketError.BadHeader => {
+                return bare_tcp(bytes)
+            },
+        }
+        if ip.proto == btrace.packet.PROTO_TCP && btrace.packet.checksum(bytes[0..btrace.packet.ipv4_header_len(ip)]) == 0 {
+            return true
+        }
+        if ip.version == 4 && btrace.packet.checksum(bytes[0..btrace.packet.ipv4_header_len(ip)]) == 0 {
+            return false
+        }
+    }
+    if bytes.len() >= btrace.packet.IPV6_HDR + btrace.packet.TCP_HDR && (bytes[0] >> 4) == 6 {
+        let ip = btrace.packet.decode_ipv6(bytes) catch {
+            btrace.packet.PacketError.TooShort | btrace.packet.PacketError.BadVersion | btrace.packet.PacketError.BadHeader => {
+                return bare_tcp(bytes)
+            },
+        }
+        let walked = btrace.packet.ipv6_payload_offset(bytes) catch {
+            btrace.packet.PacketError.TooShort | btrace.packet.PacketError.BadVersion | btrace.packet.PacketError.BadHeader => {
+                return bare_tcp(bytes)
+            },
+        }
+        if ip.version == 6 && walked.0 == btrace.packet.PROTO_TCP {
+            return true
+        }
+        if ip.version == 6 {
+            return false
+        }
+    }
+    bare_tcp(bytes)
+}
+
+priv fn bare_tcp(bytes: [u8]) -> bool {
+    // Headerless IPv6 TCP from a raw socket. Require a plausible data offset so
+    // ICMPv6 Time Exceeded / Unreachable messages are not mistaken for TCP.
+    bytes.len() >= btrace.packet.TCP_HDR && (bytes[12] >> 4) >= 5
+}
+
+/// Parse a TCP reply. IPv4 raw sockets include the IP header. IPv6 may deliver a
+/// bare TCP header; `src`/`dst` then come from `recvfrom` and the probe destination.
+pub fn parse_incoming(bytes: [u8], src: btrace.model.Ip, dst: btrace.model.Ip) -> Incoming fails { TcpError } {
+    if looks_like_ipv4_tcp(bytes) {
+        return parse_ipv4(bytes)?
+    }
+    if looks_like_ipv6_tcp(bytes) {
+        return parse_ipv6(bytes)?
+    }
+    parse_bare(bytes, src, dst)?
+}
+
+priv fn looks_like_ipv4_tcp(bytes: [u8]) -> bool {
+    if bytes.len() < btrace.packet.IPV4_MIN_HDR + btrace.packet.TCP_HDR || (bytes[0] >> 4) != 4 {
+        return false
+    }
+    let ip = btrace.packet.decode_ipv4(bytes) catch {
+        btrace.packet.PacketError.TooShort | btrace.packet.PacketError.BadVersion | btrace.packet.PacketError.BadHeader => {
+            return false
+        },
+    }
+    ip.proto == btrace.packet.PROTO_TCP && btrace.packet.checksum(bytes[0..btrace.packet.ipv4_header_len(ip)]) == 0
+}
+
+priv fn looks_like_ipv6_tcp(bytes: [u8]) -> bool {
+    if bytes.len() < btrace.packet.IPV6_HDR + btrace.packet.TCP_HDR || (bytes[0] >> 4) != 6 {
+        return false
+    }
+    let walked = btrace.packet.ipv6_payload_offset(bytes) catch {
+        btrace.packet.PacketError.TooShort | btrace.packet.PacketError.BadVersion | btrace.packet.PacketError.BadHeader => {
+            return false
+        },
+    }
+    walked.0 == btrace.packet.PROTO_TCP
+}
+
+priv fn parse_ipv4(bytes: [u8]) -> Incoming fails { TcpError } {
+    let ip = btrace.packet.decode_ipv4(bytes) catch {
+        _ => fail .NotTcp,
+    }
+    if ip.proto != btrace.packet.PROTO_TCP {
+        fail .NotTcp
+    }
+    let off = btrace.packet.ipv4_header_len(ip)
+    segment(bytes, off, btrace.model.ipv4(ip.src), btrace.model.ipv4(ip.dst))?
+}
+
+priv fn parse_ipv6(bytes: [u8]) -> Incoming fails { TcpError } {
+    let ip = btrace.packet.decode_ipv6(bytes) catch {
+        _ => fail .NotTcp,
+    }
+    let walked = btrace.packet.ipv6_payload_offset(bytes) catch {
+        _ => fail .NotTcp,
+    }
+    if walked.0 != btrace.packet.PROTO_TCP {
+        fail .NotTcp
+    }
+    segment(bytes, walked.1, ip.src, ip.dst)?
+}
+
+priv fn parse_bare(bytes: [u8], src: btrace.model.Ip, dst: btrace.model.Ip) -> Incoming fails { TcpError } {
+    segment(bytes, 0, src, dst)?
+}
+
+priv fn segment(bytes: [u8], offset: u64, src: btrace.model.Ip, dst: btrace.model.Ip) -> Incoming fails { TcpError } {
+    let tcp = btrace.packet.decode_tcp(bytes, offset) catch {
+        _ => fail .TooShort,
+    }
+    Incoming {
+        src,
+        dst,
+        src_port: tcp.src_port,
+        dst_port: tcp.dst_port,
+        seq: tcp.seq,
+        ack: tcp.ack,
+        flags: tcp.flags,
+    }
+}
+
+/// True when `incoming` is a SYN-ACK, RST, or RST-ACK for this Paris TCP probe.
+/// SYN-ACK and RST-ACK require `ack == probe.seq + 1`. A bare RST matches the 5-tuple.
+pub fn match_reply(incoming: Incoming, flow: btrace.packet.TcpFlow, seq: u32) -> bool {
+    if incoming.src != flow.dst || incoming.dst != flow.src {
+        return false
+    }
+    if incoming.src_port != flow.dst_port || incoming.dst_port != flow.src_port {
+        return false
+    }
+    let synack = (incoming.flags & btrace.packet.TCP_SYN) != 0 && (incoming.flags & btrace.packet.TCP_ACK) != 0
+    let rstack = (incoming.flags & btrace.packet.TCP_RST) != 0 && (incoming.flags & btrace.packet.TCP_ACK) != 0
+    let rst = (incoming.flags & btrace.packet.TCP_RST) != 0
+    if synack || rstack {
+        return incoming.ack == seq + 1
+    }
+    rst
+}
+
+/// True when `incoming` is our own outbound SYN.
+/// Loopback destinations share the local address, so source IP alone is not enough:
+/// a SYN-ACK or RST from `::1` / `127.0.0.1` is a real destination reply.
+/// The host kernel may also emit an RST toward the target after a SYN-ACK to an
+/// unbound port; that packet uses our source port and is ignored by reply matching.
+pub fn is_local_noise(incoming: Incoming, local: btrace.model.Ip) -> bool {
+    incoming.src == local && (incoming.flags & btrace.packet.TCP_SYN) != 0 && (incoming.flags & btrace.packet.TCP_ACK) == 0
+}
+
+/// Build a synthetic IPv4 or IPv6 TCP SYN-ACK for Fake traces and tests.
+pub fn craft_synack(flow: btrace.packet.TcpFlow, probe_seq: u32) -> Vec<u8> {
+    craft_reply(flow, probe_seq, btrace.packet.TCP_SYN | btrace.packet.TCP_ACK, true)
+}
+
+/// Build a synthetic TCP RST-ACK for a closed destination port.
+pub fn craft_rst(flow: btrace.packet.TcpFlow, probe_seq: u32) -> Vec<u8> {
+    craft_reply(flow, probe_seq, btrace.packet.TCP_RST | btrace.packet.TCP_ACK, true)
+}
+
+/// Build a synthetic bare TCP RST that matches only the reversed 5-tuple.
+pub fn craft_bare_rst(flow: btrace.packet.TcpFlow) -> Vec<u8> {
+    craft_reply(flow, 0, btrace.packet.TCP_RST, false)
+}
+
+priv fn craft_reply(flow: btrace.packet.TcpFlow, probe_seq: u32, flags: u8, with_ack: bool) -> Vec<u8> {
+    if btrace.model.is_v6(flow.dst) {
+        craft_reply6(flow, probe_seq, flags, with_ack)
+    } else {
+        craft_reply4(flow, probe_seq, flags, with_ack)
+    }
+}
+
+priv fn craft_reply4(flow: btrace.packet.TcpFlow, probe_seq: u32, flags: u8, with_ack: bool) -> Vec<u8> {
+    let total = btrace.packet.IPV4_MIN_HDR + btrace.packet.TCP_HDR
+    let pkt = std.bytes.Bytes.with_capacity(total)
+    let ip = btrace.packet.Ipv4 {
+        version: 4,
+        ihl: 5,
+        tos: 0,
+        total_len: total.to_u16(),
+        id: 1,
+        flags_frag: 0x4000,
+        ttl: 64,
+        proto: btrace.packet.PROTO_TCP,
+        checksum: 0,
+        src: btrace.model.ipv4_bits(flow.dst),
+        dst: btrace.model.ipv4_bits(flow.src),
+    }
+    pkt.push_bytes(btrace.packet.encode_ipv4(ip))
+    push_tcp(mut pkt, flow.dst_port, flow.src_port, 1, if with_ack { probe_seq + 1 } else { 0 }, flags)
+    let csum = btrace.packet.tcp_checksum(btrace.model.ipv4_bits(flow.dst), btrace.model.ipv4_bits(flow.src), pkt.view_of()[btrace.packet.IPV4_MIN_HDR..])
+    pkt.put_u16_be(btrace.packet.IPV4_MIN_HDR + 16, csum)
+    std.bytes.Bytes.into_vec(move pkt)
+}
+
+priv fn craft_reply6(flow: btrace.packet.TcpFlow, probe_seq: u32, flags: u8, with_ack: bool) -> Vec<u8> {
+    let pkt = std.bytes.Bytes.with_capacity(btrace.packet.IPV6_HDR + btrace.packet.TCP_HDR)
+    let ip = btrace.packet.Ipv6 {
+        version: 6,
+        traffic: 0,
+        flow: 0,
+        payload_len: btrace.packet.TCP_HDR.to_u16(),
+        next_header: btrace.packet.PROTO_TCP,
+        hop_limit: 64,
+        src: flow.dst,
+        dst: flow.src,
+    }
+    pkt.push_bytes(btrace.packet.encode_ipv6(ip))
+    push_tcp(mut pkt, flow.dst_port, flow.src_port, 1, if with_ack { probe_seq + 1 } else { 0 }, flags)
+    let csum = btrace.packet.tcp6_checksum(flow.dst, flow.src, pkt.view_of()[btrace.packet.IPV6_HDR..])
+    pkt.put_u16_be(btrace.packet.IPV6_HDR + 16, csum)
+    std.bytes.Bytes.into_vec(move pkt)
+}
+
+priv fn push_tcp(mut pkt: std.bytes.Bytes, src_port: u16, dst_port: u16, seq: u32, ack: u32, flags: u8) {
+    pkt.push_u16_be(src_port)
+    pkt.push_u16_be(dst_port)
+    pkt.push_u32_be(seq)
+    pkt.push_u32_be(ack)
+    pkt.push_byte(5 << 4)
+    pkt.push_byte(flags)
+    pkt.push_u16_be(65535)
+    pkt.push_u16_be(0)
+    pkt.push_u16_be(0)
+}

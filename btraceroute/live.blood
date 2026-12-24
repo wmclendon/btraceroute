@@ -10,6 +10,20 @@ pub struct ScreenState {
     pub mode: btraceroute.term_gfx.Mode
 }
 
+priv fn graph_proto_label(result: btrace.engine.TraceResult) -> str {
+    if result.proto is .Tcp {
+        let label = "TCP port "
+        label.push_u64(result.config.dst_port.to_u64())
+        label.push(" ")
+        label.push(if btrace.model.is_v6(result.target) { "IPv6" } else { "IPv4" })
+        return label
+    }
+    if result.proto is .Icmp {
+        return if btrace.model.is_v6(result.target) { "ICMP IPv6" } else { "ICMP IPv4" }
+    }
+    if btrace.model.is_v6(result.target) { "UDP IPv6" } else { "UDP IPv4" }
+}
+
 /// True when stdout is a terminal that can host the live graph.
 pub fn stdout_is_tty() -> bool needs { std.sys.Tty, std.os.Libc } {
     let fd = std.os.from_raw(1)
@@ -115,6 +129,7 @@ priv fn draw(move state: ScreenState, move result: btrace.engine.TraceResult, wa
     opt.color = color
     opt.width = width
     opt.dns = !state.args.no_dns
+    opt.proto_label = graph_proto_label(filled)
     let frame = btraceroute.render_graph.render(filled.graph, state.args.target, mut cache, opt)
     let out = ""
     if state.prev_lines > 0 {
