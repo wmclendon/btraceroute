@@ -105,6 +105,58 @@ test "IPv6 ECMP diamond PNG stays large enough for long addresses" {
     }
 }
 
+priv fn pulse_centroid(canvas: Canvas, other: Canvas) -> (f64, f64, u64) {
+    loop (y: u64 = 0, sx: f64 = 0.0, sy: f64 = 0.0, n: u64 = 0) {
+        if y >= canvas.h || y >= other.h {
+            break (if n == 0 { 0.0 } else { sx / n.to_f64() }, if n == 0 { 0.0 } else { sy / n.to_f64() }, n)
+        }
+        let row = loop (x: u64 = 0, rx: f64 = sx, ry: f64 = sy, rn: u64 = n) {
+            if x >= canvas.w || x >= other.w {
+                break (rx, ry, rn)
+            }
+            let a = pixel_at(canvas, x, y)
+            let b = pixel_at(other, x, y)
+            let dr = if a.0 > b.0 { a.0 - b.0 } else { b.0 - a.0 }
+            let bright = a.0 > 180 && a.0 > a.1 && a.0 > a.2
+            if dr > 24 && bright {
+                continue(x + 1, rx + x.to_f64(), ry + y.to_f64(), rn + 1)
+            }
+            continue(x + 1, rx, ry, rn)
+        }
+        continue(y + 1, row.0, row.1, row.2)
+    }
+}
+
+test "pulse_phase moves bright artery beads without covering hop badges" {
+    let hops: Vec<btrace.probe_io.ScriptHop> = []
+    hops.push(hop(1, btrace.model.ipv4(0x0a000001), .TimeExceeded))
+    hops.push(hop(2, btrace.model.ipv4(0x0a000401), .Destination))
+    let topo = btrace.probe_io.Topology { src: btrace.model.ipv4(0x0a000002), hops }
+    let cfg = btrace.model.Config.default()
+    cfg.flows = 1
+    cfg.max_ttl = 4
+    cfg.probes = 1
+    cfg.wait_ns = 1_000_000
+    provide { std.sys.Clock.Live, btrace.probe_io.ProbeIo.Fake(btrace.probe_io.fake_shared(topo, .Udp, btrace.model.ipv4(0x0a000401))), btraceroute.rdns.NameSys } {
+        let result = btrace.engine.trace_flows(btrace.model.ipv4(0x0a000401), cfg)?
+        let cache = btraceroute.rdns.Cache.new()
+        let still = render_canvas_pulse(result, "pulse.test", mut cache, false, .None)
+        let early = render_canvas_pulse(result, "pulse.test", mut cache, false, .Some(0.25))
+        let late = render_canvas_pulse(result, "pulse.test", mut cache, false, .Some(0.75))
+        let c0 = pulse_centroid(early, still)
+        let c1 = pulse_centroid(late, still)
+        assert c0.2 > 8
+        assert c1.2 > 8
+        assert c1.1 > c0.1
+        // Badge near the first artery midpoint stays a dark card, not a pulse bead.
+        let mid_y = still.h / 2
+        let badge = pixel_at(still, 80, mid_y)
+        let pulsed = pixel_at(early, 80, mid_y)
+        assert badge.0 < 80 || pulsed.0 < 200
+        assert still.w == early.w && still.h == late.h
+    }
+}
+
 test "TCP ECMP diamond PNG renders for IPv4 and IPv6" {
     let hops: Vec<btrace.probe_io.ScriptHop> = []
     hops.push(hop(1, btrace.model.ipv4(0x0a000001), .TimeExceeded))

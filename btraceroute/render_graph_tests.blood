@@ -146,6 +146,29 @@ test "silent hops and routing loops are labeled" {
     }
 }
 
+test "color Unicode graph paints a moving pulse mark" {
+    let hops: Vec<btrace.probe_io.ScriptHop> = []
+    hops.push(hop(1, btrace.model.ipv4(0x0a000001), .TimeExceeded))
+    hops.push(hop(2, btrace.model.ipv4(0x0a000401), .Destination))
+    let topo = btrace.probe_io.Topology { src: btrace.model.ipv4(0x0a000002), hops }
+    let cfg = btrace.model.Config.default()
+    cfg.flows = 1
+    cfg.max_ttl = 4
+    cfg.probes = 1
+    cfg.wait_ns = 1_000_000
+    provide { std.sys.Clock.Live, btrace.probe_io.ProbeIo.Fake(btrace.probe_io.fake_shared(topo, .Udp, btrace.model.ipv4(0x0a000401))), btraceroute.rdns.NameSys } {
+        let result = btrace.engine.trace_flows(btrace.model.ipv4(0x0a000401), cfg)?
+        let cache = btraceroute.rdns.Cache.new()
+        let early = render(result.graph, "pulse.test", mut cache, Options { ascii: false, color: true, width: 80, dns: false, pulse_phase: .Some(0.1) })
+        let late = render(result.graph, "pulse.test", mut cache, Options { ascii: false, color: true, width: 80, dns: false, pulse_phase: .Some(0.8) })
+        assert early.contains("◆")
+        assert late.contains("◆")
+        assert early != late
+        let still = render(result.graph, "pulse.test", mut cache, Options { ascii: false, color: true, width: 80, dns: false })
+        assert !still.contains("◆")
+    }
+}
+
 test "TCP Unicode and ASCII graphs show protocol and port in the header" {
     let hops: Vec<btrace.probe_io.ScriptHop> = []
     hops.push(hop(1, btrace.model.ipv4(0x0a000001), .TimeExceeded))

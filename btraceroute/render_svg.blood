@@ -1,0 +1,612 @@
+namespace btraceroute.render_svg
+
+/// Escape `&`, `<`, `>`, `"`, and `'` for SVG/XML text.
+pub fn xml_escape(text: str) -> str {
+    let out = ""
+    loop (i: u64 = 0, acc: str = out) {
+        if i >= text.len() {
+            break acc
+        }
+        let b = text.byte(i)
+        if b == '&' {
+            acc.push("&amp;")
+            continue(i + 1, move acc)
+        }
+        if b == '<' {
+            acc.push("&lt;")
+            continue(i + 1, move acc)
+        }
+        if b == '>' {
+            acc.push("&gt;")
+            continue(i + 1, move acc)
+        }
+        if b == '"' {
+            acc.push("&quot;")
+            continue(i + 1, move acc)
+        }
+        if b == '\'' {
+            acc.push("&apos;")
+            continue(i + 1, move acc)
+        }
+        let next = if text.is_char_boundary(i) {
+            std.text.next_grapheme(text, i)
+        } else {
+            i + 1
+        }
+        acc.push(text[i..next])
+        continue(next, move acc)
+    }
+}
+
+priv fn fmt_num(x: f64) -> str {
+    std.text.fmt_f64_fixed(x, 2)
+}
+
+priv fn hex_byte(v: u8) -> str {
+    std.text.fmt_hex_u64(v.to_u64(), 2)
+}
+
+priv fn hex_color(r: u8, g: u8, b: u8) -> str {
+    let s = "#"
+    s.push(hex_byte(r))
+    s.push(hex_byte(g))
+    s.push(hex_byte(b))
+    s
+}
+
+priv fn surface() -> str { hex_color(0x11, 0x0d, 0x0f) }
+priv fn card() -> str { hex_color(0x1a, 0x13, 0x17) }
+priv fn card_border() -> str { hex_color(0x35, 0x22, 0x29) }
+priv fn crimson() -> str { hex_color(0xc4, 0x1e, 0x3a) }
+priv fn scarlet() -> str { hex_color(0xff, 0x24, 0x00) }
+priv fn ember() -> str { hex_color(0xff, 0x7a, 0x18) }
+priv fn bone() -> str { hex_color(0xed, 0xe3, 0xd4) }
+priv fn ash() -> str { hex_color(0x8e, 0x86, 0x80) }
+priv fn ink_dark() -> str { hex_color(0x14, 0x0e, 0x11) }
+
+priv fn min_ttl(node: btrace.graph.Node) -> u8 {
+    if node.kind is .Source {
+        return 0
+    }
+    loop (i: u64 = 0, best: u8 = 255) {
+        if i >= node.ttls.len() {
+            break best
+        }
+        let t = node.ttls[i]
+        continue(i + 1, if t < best { t } else { best })
+    }
+}
+
+priv fn is_loop(node: btrace.graph.Node, graph: btrace.graph.PathGraph) -> bool {
+    for hit in graph.loops {
+        if hit.addr == node.addr {
+            return true
+        }
+    }
+    false
+}
+
+priv fn loss_of(node: btrace.graph.Node) -> f64 {
+    if node.kind is .Silent || node.recv == 0 && !(node.kind is .Source) {
+        100.0
+    } else {
+        node.loss_pct
+    }
+}
+
+priv fn host_primary(node: btrace.graph.Node, mut cache: btraceroute.rdns.Cache, dns: bool) -> str needs { btraceroute.rdns.NameSys } {
+    if node.kind is .Silent {
+        return "*"
+    }
+    if node.kind is .Source {
+        return "src"
+    }
+    let ip = btrace.model.ip_text(node.addr)
+    if !dns {
+        return ip
+    }
+    let name = if node.hostname.len() > 0 && node.hostname != ip {
+        node.hostname.clone()
+    } else {
+        btraceroute.rdns.lookup(mut cache, node.addr, dns)
+    }
+    if name == ip { ip } else { name }
+}
+
+priv fn host_secondary(node: btrace.graph.Node, primary: str) -> str {
+    if node.kind is .Silent || node.kind is .Source {
+        return ""
+    }
+    let ip = btrace.model.ip_text(node.addr)
+    if primary == ip { "" } else { ip }
+}
+
+priv fn ms_short(ns: u64) -> str {
+    let tenths = (ns + 50_000) / 100_000
+    let whole = tenths / 10
+    let frac = tenths % 10
+    let s = ""
+    s.push_u64(whole)
+    s.push(".")
+    s.push_u64(frac)
+    s.push("ms")
+    s
+}
+
+priv fn loss_short(pct: f64) -> str {
+    let n = std.f64.round(pct).to_u64()
+    let s = ""
+    s.push_u64(n)
+    s.push("%")
+    s
+}
+
+priv fn hop_badge(ttl: u8) -> str {
+    let s = ""
+    if ttl < 10 {
+        s.push("0")
+    }
+    s.push_u64(ttl.to_u64())
+    s
+}
+
+priv fn flow_tag(flows: Vec<u64>) -> str {
+    if flows.len() == 0 {
+        return ""
+    }
+    let s = "f"
+    loop (i: u64 = 0, out: str = s) {
+        if i >= flows.len() {
+            break out
+        }
+        if i > 0 {
+            out.push(",")
+        }
+        out.push_u64(flows[i])
+        continue(i + 1, move out)
+    }
+}
+
+priv fn proto_text(result: btrace.engine.TraceResult) -> str {
+    if result.proto is .Icmp {
+        return "ICMP"
+    }
+    if result.proto is .Tcp {
+        let label = "TCP port "
+        label.push_u64(result.config.dst_port.to_u64())
+        return label
+    }
+    "UDP"
+}
+
+priv fn family_text(ip: btrace.model.Ip) -> str {
+    if btrace.model.is_v6(ip) { "IPv6" } else { "IPv4" }
+}
+
+priv fn fill_color(loss_pct: f64, dest: bool) -> str {
+    if dest {
+        scarlet()
+    } else if loss_pct >= 50.0 {
+        scarlet()
+    } else if loss_pct > 0.0 {
+        ember()
+    } else {
+        crimson()
+    }
+}
+
+priv fn outline_color(loss_pct: f64, silent: bool, dest: bool) -> str {
+    if dest {
+        scarlet()
+    } else if silent || loss_pct >= 100.0 {
+        ash()
+    } else if loss_pct >= 50.0 {
+        scarlet()
+    } else if loss_pct > 0.0 {
+        ember()
+    } else {
+        crimson()
+    }
+}
+
+priv fn edge_color(loss: f64, flows: u64) -> str {
+    if loss >= 50.0 {
+        scarlet()
+    } else if loss > 0.0 {
+        ember()
+    } else if flows > 1 {
+        hex_color(0xd4, 0x3a, 0x52)
+    } else {
+        crimson()
+    }
+}
+
+priv fn drop_path(cx: f64, cy: f64) -> str {
+    let tip_y = cy - 20.0
+    let bulb_y = cy + 6.0
+    let s = "M "
+    s.push(fmt_num(cx))
+    s.push(" ")
+    s.push(fmt_num(tip_y))
+    s.push(" C ")
+    s.push(fmt_num(cx + 8.0))
+    s.push(" ")
+    s.push(fmt_num(cy - 12.0))
+    s.push(" ")
+    s.push(fmt_num(cx + 14.0))
+    s.push(" ")
+    s.push(fmt_num(cy - 2.0))
+    s.push(" ")
+    s.push(fmt_num(cx + 14.0))
+    s.push(" ")
+    s.push(fmt_num(bulb_y))
+    s.push(" A 14 14 0 1 1 ")
+    s.push(fmt_num(cx - 14.0))
+    s.push(" ")
+    s.push(fmt_num(bulb_y))
+    s.push(" C ")
+    s.push(fmt_num(cx - 14.0))
+    s.push(" ")
+    s.push(fmt_num(cy - 2.0))
+    s.push(" ")
+    s.push(fmt_num(cx - 8.0))
+    s.push(" ")
+    s.push(fmt_num(cy - 12.0))
+    s.push(" ")
+    s.push(fmt_num(cx))
+    s.push(" ")
+    s.push(fmt_num(tip_y))
+    s.push(" Z")
+    s
+}
+
+priv fn find_placed(placed: Vec<btraceroute.render_pixel.Placed>, id: u64) -> Option<btraceroute.render_pixel.Placed> {
+    for p in placed {
+        if p.id == id {
+            return .Some(p)
+        }
+    }
+    .None
+}
+
+priv fn node_subline(node: btrace.graph.Node, secondary: str) -> str {
+    let s = ""
+    if secondary.len() > 0 {
+        s.push(secondary)
+        s.push("  ")
+    }
+    if node.kind is .Silent || (node.recv == 0 && !(node.kind is .Source)) {
+        s.push("*  ")
+        s.push(loss_short(100.0))
+    } else if node.kind is .Source {
+        s.push("origin")
+    } else {
+        s.push(ms_short(node.avg_ns))
+        s.push("  ")
+        s.push(loss_short(node.loss_pct))
+    }
+    let tag = flow_tag(node.flows)
+    if tag.len() > 0 && !(node.kind is .Source) {
+        s.push("  ")
+        s.push(tag)
+    }
+    s
+}
+
+priv fn push_drop(mut out: str, id: u64, cx: f64, cy: f64, loss_pct: f64, dest: bool, source: bool, looped: bool, silent: bool) {
+    let loss = std.f64.clamp(loss_pct, 0.0, 100.0)
+    let fill_ratio = 1.0 - loss / 100.0
+    let fill = if source { crimson() } else { fill_color(loss, dest) }
+    let outline = if source { bone() } else { outline_color(loss, silent, dest) }
+    let path = drop_path(cx, cy)
+    out.push("<clipPath id=\"drop")
+    out.push_u64(id)
+    out.push("\"><path d=\"")
+    out.push(path)
+    out.push("\"/></clipPath>\n")
+    if dest {
+        out.push("<circle cx=\"")
+        out.push(fmt_num(cx))
+        out.push("\" cy=\"")
+        out.push(fmt_num(cy + 4.0))
+        out.push("\" r=\"20\" fill=\"")
+        out.push(scarlet())
+        out.push("\" fill-opacity=\"0.18\"/>\n")
+    }
+    if looped {
+        out.push("<circle cx=\"")
+        out.push(fmt_num(cx))
+        out.push("\" cy=\"")
+        out.push(fmt_num(cy + 2.0))
+        out.push("\" r=\"18\" fill=\"none\" stroke=\"")
+        out.push(scarlet())
+        out.push("\" stroke-width=\"1.6\"/>\n")
+    }
+    out.push("<g clip-path=\"url(#drop")
+    out.push_u64(id)
+    out.push(")\">\n")
+    out.push("<path d=\"")
+    out.push(path)
+    out.push("\" fill=\"")
+    out.push(ink_dark())
+    out.push("\"/>\n")
+    if fill_ratio > 0.0 && !silent && loss < 100.0 {
+        let fill_top = cy + 20.0 - fill_ratio * 38.0
+        let fill_h = (cy + 22.0) - fill_top
+        out.push("<rect x=\"")
+        out.push(fmt_num(cx - 16.0))
+        out.push("\" y=\"")
+        out.push(fmt_num(fill_top))
+        out.push("\" width=\"32\" height=\"")
+        out.push(fmt_num(if fill_h < 0.0 { 0.0 } else { fill_h }))
+        out.push("\" fill=\"")
+        out.push(fill)
+        out.push("\"/>\n")
+        if fill_ratio < 1.0 {
+            out.push("<line x1=\"")
+            out.push(fmt_num(cx - 14.0))
+            out.push("\" y1=\"")
+            out.push(fmt_num(fill_top))
+            out.push("\" x2=\"")
+            out.push(fmt_num(cx + 14.0))
+            out.push("\" y2=\"")
+            out.push(fmt_num(fill_top))
+            out.push("\" stroke=\"")
+            out.push(bone())
+            out.push("\" stroke-width=\"1.2\" stroke-opacity=\"0.7\"/>\n")
+        }
+    }
+    out.push("</g>\n")
+    out.push("<path d=\"")
+    out.push(path)
+    out.push("\" fill=\"none\" stroke=\"")
+    out.push(outline)
+    out.push("\" stroke-width=\"1.7\"/>\n")
+}
+
+priv fn push_header(mut out: str, w: u64, target: str, result: btrace.engine.TraceResult) {
+    out.push("<rect x=\"0\" y=\"0\" width=\"")
+    out.push_u64(w)
+    out.push("\" height=\"")
+    out.push_u64(btraceroute.render_pixel.HEADER_H)
+    out.push("\" fill=\"")
+    out.push(card())
+    out.push("\"/>\n")
+    out.push("<rect x=\"0\" y=\"")
+    out.push_u64(btraceroute.render_pixel.HEADER_H - 1)
+    out.push("\" width=\"")
+    out.push_u64(w)
+    out.push("\" height=\"1\" fill=\"")
+    out.push(card_border())
+    out.push("\"/>\n")
+    let title = "btraceroute "
+    title.push(target)
+    title.push("  ·  ")
+    title.push(proto_text(result))
+    title.push("  ·  ")
+    title.push(family_text(result.target))
+    title.push("  ·  ")
+    title.push_u64(result.flows.len())
+    title.push(" flows")
+    out.push("<text x=\"20\" y=\"34\" fill=\"")
+    out.push(bone())
+    out.push("\" font-family=\"ui-monospace, SFMono-Regular, Menlo, Consolas, monospace\" font-size=\"13\">")
+    out.push(xml_escape(title))
+    out.push("</text>\n")
+}
+
+priv fn push_legend(mut out: str, w: u64, h: u64) {
+    let y = h - btraceroute.render_pixel.LEGEND_H
+    out.push("<rect x=\"0\" y=\"")
+    out.push_u64(y)
+    out.push("\" width=\"")
+    out.push_u64(w)
+    out.push("\" height=\"")
+    out.push_u64(btraceroute.render_pixel.LEGEND_H)
+    out.push("\" fill=\"")
+    out.push(card())
+    out.push("\"/>\n")
+    out.push("<rect x=\"0\" y=\"")
+    out.push_u64(y)
+    out.push("\" width=\"")
+    out.push_u64(w)
+    out.push("\" height=\"1\" fill=\"")
+    out.push(card_border())
+    out.push("\"/>\n")
+    push_drop(mut out, 9001, 36.0, (y + 38).to_f64(), 0.0, false, false, false, false)
+    out.push("<text x=\"58\" y=\"")
+    out.push_u64(y + 42)
+    out.push("\" fill=\"")
+    out.push(ash())
+    out.push("\" font-family=\"ui-monospace, SFMono-Regular, Menlo, Consolas, monospace\" font-size=\"12\">0% loss</text>\n")
+    push_drop(mut out, 9002, 150.0, (y + 38).to_f64(), 50.0, false, false, false, false)
+    out.push("<text x=\"172\" y=\"")
+    out.push_u64(y + 42)
+    out.push("\" fill=\"")
+    out.push(ash())
+    out.push("\" font-family=\"ui-monospace, SFMono-Regular, Menlo, Consolas, monospace\" font-size=\"12\">50%</text>\n")
+    push_drop(mut out, 9003, 230.0, (y + 38).to_f64(), 100.0, false, false, false, true)
+    out.push("<text x=\"252\" y=\"")
+    out.push_u64(y + 42)
+    out.push("\" fill=\"")
+    out.push(ash())
+    out.push("\" font-family=\"ui-monospace, SFMono-Regular, Menlo, Consolas, monospace\" font-size=\"12\">100%</text>\n")
+    out.push("<text x=\"340\" y=\"")
+    out.push_u64(y + 42)
+    out.push("\" fill=\"")
+    out.push(crimson())
+    out.push("\" font-family=\"ui-monospace, SFMono-Regular, Menlo, Consolas, monospace\" font-size=\"12\">healthy</text>\n")
+    out.push("<text x=\"420\" y=\"")
+    out.push_u64(y + 42)
+    out.push("\" fill=\"")
+    out.push(ember())
+    out.push("\" font-family=\"ui-monospace, SFMono-Regular, Menlo, Consolas, monospace\" font-size=\"12\">elevated</text>\n")
+    out.push("<text x=\"510\" y=\"")
+    out.push_u64(y + 42)
+    out.push("\" fill=\"")
+    out.push(scarlet())
+    out.push("\" font-family=\"ui-monospace, SFMono-Regular, Menlo, Consolas, monospace\" font-size=\"12\">lossy / dest</text>\n")
+    out.push("<text x=\"630\" y=\"")
+    out.push_u64(y + 42)
+    out.push("\" fill=\"")
+    out.push(ash())
+    out.push("\" font-family=\"ui-monospace, SFMono-Regular, Menlo, Consolas, monospace\" font-size=\"12\">silent</text>\n")
+}
+
+/// Render the path graph as a standalone Blood-motif SVG document.
+pub fn render(result: btrace.engine.TraceResult, target_name: str, mut cache: btraceroute.rdns.Cache, dns: bool) -> str needs { btraceroute.rdns.NameSys } {
+    let graph = result.graph.clone()
+    let size = btraceroute.render_pixel.canvas_size(graph)
+    let placed = btraceroute.render_pixel.place_nodes(graph, size.0)
+    let out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<svg xmlns=\"http://www.w3.org/2000/svg\" width=\""
+    out.push_u64(size.0)
+    out.push("\" height=\"")
+    out.push_u64(size.1)
+    out.push("\" viewBox=\"0 0 ")
+    out.push_u64(size.0)
+    out.push(" ")
+    out.push_u64(size.1)
+    out.push("\">\n")
+    out.push("<rect width=\"100%\" height=\"100%\" fill=\"")
+    out.push(surface())
+    out.push("\"/>\n")
+    push_header(mut out, size.0, target_name, result)
+    loop (i: u64 = 0) {
+        if i >= graph.edges.len() {
+            break
+        }
+        let e = graph.edges[i].clone()
+        if find_placed(placed, e.from) is .Some(a) && find_placed(placed, e.to) is .Some(b) {
+            let x0 = a.drop_x
+            let y0 = a.drop_y + 22.0
+            let x1 = b.drop_x
+            let y1 = b.drop_y - 22.0
+            let c1y = y0 + (y1 - y0) * 0.45
+            let c2y = y1 - (y1 - y0) * 0.45
+            out.push("<path d=\"M ")
+            out.push(fmt_num(x0))
+            out.push(" ")
+            out.push(fmt_num(y0))
+            out.push(" C ")
+            out.push(fmt_num(x0))
+            out.push(" ")
+            out.push(fmt_num(c1y))
+            out.push(" ")
+            out.push(fmt_num(x1))
+            out.push(" ")
+            out.push(fmt_num(c2y))
+            out.push(" ")
+            out.push(fmt_num(x1))
+            out.push(" ")
+            out.push(fmt_num(y1))
+            out.push("\" fill=\"none\" stroke=\"")
+            out.push(edge_color(e.loss_pct, e.flows.len()))
+            out.push("\" stroke-width=\"")
+            out.push(if e.flows.len() > 1 { "3.2" } else { "2.6" })
+            out.push("\" stroke-linecap=\"round\"/>\n")
+        }
+        continue(i + 1)
+    }
+    loop (i: u64 = 0) {
+        if i >= graph.edges.len() {
+            break
+        }
+        let e = graph.edges[i].clone()
+        if find_placed(placed, e.from) is .Some(a) && find_placed(placed, e.to) is .Some(b) {
+            let mx = (a.drop_x + b.drop_x) * 0.5
+            let my = (a.drop_y + b.drop_y) * 0.5
+            let shift = if a.drop_x == b.drop_x {
+                36.0
+            } else if b.drop_x > a.drop_x {
+                22.0
+            } else {
+                0.0 - 22.0
+            }
+            let label = ms_short(e.delta_ns)
+            label.push(" · ")
+            label.push(loss_short(e.loss_pct))
+            let tw = std.text.char_count(label).to_f64() * 7.2
+            let bw = tw + 16.0
+            let bx = mx + shift - bw * 0.5
+            let by = my - 10.0
+            out.push("<rect x=\"")
+            out.push(fmt_num(bx))
+            out.push("\" y=\"")
+            out.push(fmt_num(by))
+            out.push("\" width=\"")
+            out.push(fmt_num(bw))
+            out.push("\" height=\"20\" rx=\"8\" fill=\"")
+            out.push(card())
+            out.push("\" stroke=\"")
+            out.push(card_border())
+            out.push("\"/>\n")
+            out.push("<text x=\"")
+            out.push(fmt_num(mx + shift))
+            out.push("\" y=\"")
+            out.push(fmt_num(my + 4.0))
+            out.push("\" text-anchor=\"middle\" fill=\"")
+            out.push(if e.loss_pct > 0.0 { ember() } else { bone() })
+            out.push("\" font-family=\"ui-monospace, SFMono-Regular, Menlo, Consolas, monospace\" font-size=\"11\">")
+            out.push(xml_escape(label))
+            out.push("</text>\n")
+        }
+        continue(i + 1)
+    }
+    loop (i: u64 = 0) {
+        if i >= placed.len() {
+            break
+        }
+        let p = placed[i]
+        let node = graph.nodes[p.id].clone()
+        out.push("<rect x=\"")
+        out.push(fmt_num(p.card_x))
+        out.push("\" y=\"")
+        out.push(fmt_num(p.card_y))
+        out.push("\" width=\"")
+        out.push(fmt_num(p.card_w))
+        out.push("\" height=\"")
+        out.push(fmt_num(p.card_h))
+        out.push("\" rx=\"10\" fill=\"")
+        out.push(card())
+        out.push("\" stroke=\"")
+        out.push(card_border())
+        out.push("\"/>\n")
+        let silent = node.kind is .Silent || (node.recv == 0 && !(node.kind is .Source))
+        push_drop(mut out, p.id, p.drop_x, p.drop_y, loss_of(node), node.kind is .Destination, node.kind is .Source, is_loop(node, graph), silent)
+        let badge = if node.kind is .Source { "00" } else { hop_badge(min_ttl(node)) }
+        out.push("<text x=\"")
+        out.push(fmt_num(p.card_x + 10.0))
+        out.push("\" y=\"")
+        out.push(fmt_num(p.card_y + 20.0))
+        out.push("\" fill=\"")
+        out.push(ember())
+        out.push("\" font-family=\"ui-monospace, SFMono-Regular, Menlo, Consolas, monospace\" font-size=\"12\">")
+        out.push(xml_escape(badge))
+        out.push("</text>\n")
+        let primary = host_primary(node, mut cache, dns)
+        out.push("<text x=\"")
+        out.push(fmt_num(p.card_x + 34.0))
+        out.push("\" y=\"")
+        out.push(fmt_num(p.card_y + 20.0))
+        out.push("\" fill=\"")
+        out.push(bone())
+        out.push("\" font-family=\"ui-monospace, SFMono-Regular, Menlo, Consolas, monospace\" font-size=\"12\">")
+        out.push(xml_escape(primary))
+        out.push("</text>\n")
+        let secondary = host_secondary(node, primary)
+        let sub = node_subline(node, secondary)
+        out.push("<text x=\"")
+        out.push(fmt_num(p.card_x + 10.0))
+        out.push("\" y=\"")
+        out.push(fmt_num(p.card_y + 48.0))
+        out.push("\" fill=\"")
+        out.push(ash())
+        out.push("\" font-family=\"ui-monospace, SFMono-Regular, Menlo, Consolas, monospace\" font-size=\"12\">")
+        out.push(xml_escape(sub))
+        out.push("</text>\n")
+        continue(i + 1)
+    }
+    push_legend(mut out, size.0, size.1)
+    out.push("</svg>\n")
+    out
+}

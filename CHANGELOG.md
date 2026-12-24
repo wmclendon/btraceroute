@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.0-alpha.6 — 2026-12-24
+
+SVG snapshots, animated GIF export, and a live artery pulse.
+
+- Blood-drop arteries carry a glowing crimson/scarlet pulse bead with a bone tip and a short trailing glow. `--pulse` is on by default in live mode; `--no-pulse` hides the bead. The completed frame renders cleanly.
+- Live Kitty/iTerm2 redraws and the Unicode fallback advance `pulse_phase` on each hop and during sliced probe waits so pulses keep moving while a trace is in flight.
+- `--snapshot FILE` writes PNG by default and a standalone Blood-motif SVG when `FILE` ends in `.svg` (case-insensitive), including `--text` and `--json` runs. SVG uses the same DAG layout, teardrop `<clipPath>` fills of `1 - loss`, curved arteries, hop cards, header, and legend, with XML escaping.
+- `--export-gif FILE.gif` records hop snapshots and writes a pure-Blood looping GIF89a with a shared 256-color Blood palette, NETSCAPE2.0 loop, and LZW frames. `--gif-speed` scales delays (`2.0` is twice as fast). Frames share the final canvas size, pulse unless `--no-pulse`, and hold the completed graph before looping.
+- Rootless tests cover pulse motion, SVG clip fills and escaping, GIF89a structure and delay scaling, and Fake `--text` SVG/GIF export.
+
 ## 0.1.0-alpha.5 — 2026-12-24
 
 Dual-stack Paris TCP SYN probes (`--proto tcp`).

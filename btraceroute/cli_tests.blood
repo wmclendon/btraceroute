@@ -101,3 +101,16 @@ test "CLI parses --graphics and --snapshot" {
     let err = try to_config(bad)
     assert err.is_err()
 }
+
+test "CLI parses --export-gif, --gif-speed, and --no-pulse" {
+    let a = parse(["--export-gif", "/tmp/trace.gif", "--gif-speed", "2.0", "--no-pulse", "--snapshot", "trace.svg", "127.0.0.1"])?
+    assert a.export_gif == "/tmp/trace.gif"
+    assert a.gif_speed == 2.0
+    assert a.no_pulse
+    assert a.snapshot == "trace.svg"
+    let cfg = to_config(a)?
+    assert cfg.flows == 6
+    let slow = parse(["--gif-speed", "0", "127.0.0.1"])?
+    let bad = try to_config(slow)
+    assert bad.is_err()
+}
