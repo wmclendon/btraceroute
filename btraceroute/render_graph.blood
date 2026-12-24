@@ -205,6 +205,12 @@ priv fn node_line(node: btrace.graph.Node, graph: btrace.graph.PathGraph, mut ca
     line.push(btraceroute.style.paint(opt.color, if node.loss_pct > 0.0 { btraceroute.style.CRIMSON } else { btraceroute.style.ASH }, btrace.stats.loss_text(node.loss_pct)))
     line.push("  ")
     line.push(btraceroute.style.paint(opt.color, status_color(status), status))
+    let tags = btrace.graph.node_tags(node)
+    if tags.len() > 0 {
+        line.push("  ")
+        let tag_color = if node.nat_detected { btraceroute.style.SCARLET } else { btraceroute.style.EMBER }
+        line.push(btraceroute.style.paint(opt.color, tag_color, tags))
+    }
     if node.flows.len() > 0 && node.kind is .Router {
         line.push("  ")
         line.push(btraceroute.style.paint(opt.color, btraceroute.style.EMBER, flow_tag(node.flows)))

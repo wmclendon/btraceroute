@@ -38,7 +38,7 @@ pub enum IcmpError {
 }
 
 /// Quoted original probe extracted from an ICMP error.
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub struct Quote {
     pub src: btrace.model.Ip
     pub dst: btrace.model.Ip
@@ -51,6 +51,7 @@ pub struct Quote {
     pub icmp_ident: u16
     pub icmp_seq: u16
     pub icmp_csum: u16
+    pub payload_id: u16 = 0
 }
 
 /// Parsed ICMP message received on the raw ICMP socket (IPv4 header included).
@@ -63,6 +64,7 @@ pub struct Incoming {
     pub icmp_ident: u16
     pub icmp_seq: u16
     pub quote: Option<Quote>
+    pub mpls: Vec<btrace.model.MplsLabel> = []
 }
 
 priv fn empty_quote() -> Quote {
@@ -78,6 +80,7 @@ priv fn empty_quote() -> Quote {
         icmp_ident: 0,
         icmp_seq: 0,
         icmp_csum: 0,
+        payload_id: 0,
     }
 }
 
@@ -117,6 +120,11 @@ pub fn parse_incoming(bytes: [u8]) -> Incoming fails { IcmpError } {
     } else {
         .None
     }
+    let mpls = if type_ == TIME_EXCEEDED || type_ == DEST_UNREACH {
+        btrace.mpls.parse_icmp(bytes[off..])
+    } else {
+        []
+    }
     Incoming {
         src: btrace.model.ipv4(ip.src),
         dst: btrace.model.ipv4(ip.dst),
@@ -125,6 +133,7 @@ pub fn parse_incoming(bytes: [u8]) -> Incoming fails { IcmpError } {
         icmp_ident,
         icmp_seq,
         quote,
+        mpls,
     }
 }
 
@@ -143,6 +152,11 @@ pub fn parse_incoming6(bytes: [u8], src: btrace.model.Ip, dst: btrace.model.Ip) 
     } else {
         .None
     }
+    let mpls = if type_ == ICMP6_TIME_EXCEEDED || type_ == ICMP6_DEST_UNREACH {
+        btrace.mpls.parse_icmp(bytes)
+    } else {
+        []
+    }
     Incoming {
         src,
         dst,
@@ -151,6 +165,7 @@ pub fn parse_incoming6(bytes: [u8], src: btrace.model.Ip, dst: btrace.model.Ip) 
         icmp_ident,
         icmp_seq,
         quote,
+        mpls,
     }
 }
 
@@ -171,6 +186,7 @@ pub fn parse_quote(bytes: [u8], offset: u64) -> Quote fails { IcmpError } {
     let dport = std.bytes.load_u16_be(quoted, qoff + 2)
     let word3 = std.bytes.load_u16_be(quoted, qoff + 4)
     let word4 = std.bytes.load_u16_be(quoted, qoff + 6)
+    let payload_id = if quoted.len() >= qoff + 10 { std.bytes.load_u16_be(quoted, qoff + 8) } else { 0 }
     Quote {
         src: btrace.model.ipv4(ip.src),
         dst: btrace.model.ipv4(ip.dst),
@@ -183,6 +199,7 @@ pub fn parse_quote(bytes: [u8], offset: u64) -> Quote fails { IcmpError } {
         icmp_ident: word3,
         icmp_seq: word4,
         icmp_csum: dport,
+        payload_id,
     }
 }
 
@@ -207,6 +224,7 @@ pub fn parse_quote6(bytes: [u8], offset: u64) -> Quote fails { IcmpError } {
     let dport = std.bytes.load_u16_be(quoted, qoff + 2)
     let word3 = std.bytes.load_u16_be(quoted, qoff + 4)
     let word4 = std.bytes.load_u16_be(quoted, qoff + 6)
+    let payload_id = if quoted.len() >= qoff + 10 { std.bytes.load_u16_be(quoted, qoff + 8) } else { 0 }
     Quote {
         src: ip.src,
         dst: ip.dst,
@@ -219,15 +237,24 @@ pub fn parse_quote6(bytes: [u8], offset: u64) -> Quote fails { IcmpError } {
         icmp_ident: word3,
         icmp_seq: word4,
         icmp_csum: dport,
+        payload_id,
     }
 }
 
 /// True when `quote` belongs to the UDP probe identified by `flow` and `probe_id`.
+/// Destination, destination port, and probe identity stay required so a NAT that
+/// rewrites source IP, source port, or checksum can still match.
 pub fn match_udp(quote: Quote, flow: btrace.packet.UdpFlow, probe_id: u16) -> bool {
-    if btrace.model.is_v6(flow.dst) {
-        return quote.proto == btrace.packet.PROTO_UDP && quote.src == flow.src && quote.dst == flow.dst && quote.sport == flow.src_port && quote.dport == flow.dst_port && quote.udp_csum == flow.checksum
+    if quote.proto != btrace.packet.PROTO_UDP || quote.dst != flow.dst || quote.dport != flow.dst_port {
+        return false
     }
-    quote.proto == btrace.packet.PROTO_UDP && quote.src == flow.src && quote.dst == flow.dst && quote.sport == flow.src_port && quote.dport == flow.dst_port && quote.udp_csum == flow.checksum && quote.ip_id == probe_id
+    if !btrace.model.is_v6(flow.dst) && quote.ip_id == probe_id {
+        return true
+    }
+    if quote.payload_id == probe_id {
+        return true
+    }
+    quote.src == flow.src && quote.sport == flow.src_port && quote.udp_csum == flow.checksum && (btrace.model.is_v6(flow.dst) || quote.ip_id == probe_id)
 }
 
 /// True when `incoming` is an Echo Reply for this ICMP flow and sequence.
@@ -237,9 +264,16 @@ pub fn match_echo_reply(incoming: Incoming, flow: btrace.packet.IcmpFlow, seq: u
 }
 
 /// True when `quote` belongs to the ICMP Echo probe identified by `flow` and `seq`.
+/// Sequence stays required so a NAT that rewrites identifier or checksum can still match.
 pub fn match_icmp_quote(quote: Quote, flow: btrace.packet.IcmpFlow, seq: u16) -> bool {
     let proto = if btrace.model.is_v6(flow.dst) { btrace.packet.PROTO_ICMPV6 } else { btrace.packet.PROTO_ICMP }
-    quote.proto == proto && quote.src == flow.src && quote.dst == flow.dst && quote.icmp_ident == flow.ident && quote.icmp_seq == seq && quote.icmp_csum == flow.checksum
+    if quote.proto != proto || quote.dst != flow.dst || quote.icmp_seq != seq {
+        return false
+    }
+    if quote.icmp_ident == flow.ident && quote.icmp_csum == flow.checksum && quote.src == flow.src {
+        return true
+    }
+    quote.icmp_seq == seq
 }
 
 /// Reconstruct the 32-bit TCP sequence quoted in the first 8 L4 bytes.
@@ -248,8 +282,10 @@ pub fn quote_tcp_seq(quote: Quote) -> u32 {
 }
 
 /// True when `quote` belongs to the TCP SYN probe identified by `flow` and `seq`.
+/// Destination, destination port, and the Paris sequence tag stay required so a NAT
+/// that rewrites source IP or source port can still match.
 pub fn match_tcp(quote: Quote, flow: btrace.packet.TcpFlow, seq: u32) -> bool {
-    quote.proto == btrace.packet.PROTO_TCP && quote.src == flow.src && quote.dst == flow.dst && quote.sport == flow.src_port && quote.dport == flow.dst_port && quote_tcp_seq(quote) == seq
+    quote.proto == btrace.packet.PROTO_TCP && quote.dst == flow.dst && quote.dport == flow.dst_port && quote_tcp_seq(quote) == seq && btrace.packet.tcp_seq_tagged(seq)
 }
 
 /// Build a synthetic IPv4+ICMP Time Exceeded quoting `probe` for Fake traces and tests.
@@ -324,9 +360,36 @@ priv fn craft_echo_reply6(flow: btrace.packet.IcmpFlow, seq: u16) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move pkt)
 }
 
+priv fn quote_len_of(probe: [u8], min_len: u64) -> u64 {
+    if probe.len() < min_len { probe.len() } else { probe.len() }
+}
+
+priv fn pad_quote(mut pkt: std.bytes.Bytes, icmp_off: u64, quoted: u64) {
+    let total = icmp_off + 8 + quoted
+    let padded = if (8 + quoted) % 4 == 0 { total } else { total + (4 - (8 + quoted) % 4) }
+    loop (n: u64 = pkt.len()) {
+        if n >= padded {
+            break
+        }
+        pkt.push_byte(0)
+        continue(n + 1)
+    }
+}
+
 priv fn craft_error(from: u32, probe: [u8], type_: u8, code: u8) -> Vec<u8> {
-    let quote_len = if probe.len() < 28 { probe.len() } else { 28 }
-    let icmp_len = 8 + quote_len
+    craft_error_mpls(from, probe, type_, code, [])
+}
+
+priv fn craft_error6(from: btrace.model.Ip, probe: [u8], type_: u8, code: u8) -> Vec<u8> {
+    craft_error6_mpls(from, probe, type_, code, [])
+}
+
+/// Build a synthetic IPv4 ICMP error, optionally appending an RFC 4950 MPLS extension.
+pub fn craft_error_mpls(from: u32, probe: [u8], type_: u8, code: u8, labels: Vec<btrace.model.MplsLabel>) -> Vec<u8> {
+    let quote_len = quote_len_of(probe, 28)
+    let ext = if labels.len() > 0 { btrace.mpls.encode_extension(labels) } else { [] }
+    let padded = if (8 + quote_len) % 4 == 0 { 8 + quote_len } else { 8 + quote_len + (4 - (8 + quote_len) % 4) }
+    let icmp_len = padded + ext.len()
     let total = 20 + icmp_len
     let dst = if probe.len() >= 16 { std.bytes.load_u32_be(probe, 12) } else { 0 }
     let pkt = std.bytes.Bytes.with_capacity(total)
@@ -347,23 +410,42 @@ priv fn craft_error(from: u32, probe: [u8], type_: u8, code: u8) -> Vec<u8> {
     pkt.push_byte(type_)
     pkt.push_byte(code)
     pkt.push_u16_be(0)
-    pkt.push_u32_be(0)
-    pkt.push_bytes(probe[0..quote_len])
+    pkt.push_byte(0)
+    let words = if labels.len() > 0 { ((quote_len + 3) / 4).to_u8() } else { 0 }
+    pkt.push_byte(words)
+    pkt.push_u16_be(0)
+    if probe.len() >= quote_len {
+        pkt.push_bytes(probe[0..quote_len])
+    }
+    pad_quote(mut pkt, 20, quote_len)
+    if ext.len() > 0 {
+        pkt.push_bytes(ext)
+    }
     let csum = btrace.packet.checksum(pkt.view_of()[20..])
     pkt.put_u16_be(22, csum)
     std.bytes.Bytes.into_vec(move pkt)
 }
 
-priv fn craft_error6(from: btrace.model.Ip, probe: [u8], type_: u8, code: u8) -> Vec<u8> {
-    let quote_len = if probe.len() < 48 { probe.len() } else { 48 }
-    let icmp_len = 8 + quote_len
+/// Build a synthetic ICMPv6 error, optionally appending an RFC 4950 MPLS extension.
+pub fn craft_error6_mpls(from: btrace.model.Ip, probe: [u8], type_: u8, code: u8, labels: Vec<btrace.model.MplsLabel>) -> Vec<u8> {
+    let quote_len = quote_len_of(probe, 48)
+    let ext = if labels.len() > 0 { btrace.mpls.encode_extension(labels) } else { [] }
+    let padded = if (8 + quote_len) % 4 == 0 { 8 + quote_len } else { 8 + quote_len + (4 - (8 + quote_len) % 4) }
+    let icmp_len = padded + ext.len()
     let pkt = std.bytes.Bytes.with_capacity(icmp_len)
     pkt.push_byte(type_)
     pkt.push_byte(code)
     pkt.push_u16_be(0)
-    pkt.push_u32_be(0)
+    pkt.push_byte(0)
+    let words = if labels.len() > 0 { ((quote_len + 3) / 4).to_u8() } else { 0 }
+    pkt.push_byte(words)
+    pkt.push_u16_be(0)
     if probe.len() >= quote_len {
         pkt.push_bytes(probe[0..quote_len])
+    }
+    pad_quote(mut pkt, 0, quote_len)
+    if ext.len() > 0 {
+        pkt.push_bytes(ext)
     }
     let quoted = if probe.len() >= 24 {
         btrace.packet.decode_ipv6(probe) ?? btrace.packet.Ipv6 { version: 6, traffic: 0, flow: 0, payload_len: 0, next_header: 0, hop_limit: 0, src: btrace.model.unspecified(), dst: btrace.model.unspecified() }
@@ -373,6 +455,14 @@ priv fn craft_error6(from: btrace.model.Ip, probe: [u8], type_: u8, code: u8) ->
     let csum = btrace.packet.icmp6_checksum(from, quoted.src, pkt.view_of())
     pkt.put_u16_be(2, csum)
     std.bytes.Bytes.into_vec(move pkt)
+}
+
+/// Time Exceeded reply that carries an MPLS label stack.
+pub fn craft_time_exceeded_mpls(from: btrace.model.Ip, probe: [u8], labels: Vec<btrace.model.MplsLabel>) -> Vec<u8> {
+    if btrace.model.is_v6(from) || (probe.len() > 0 && (probe[0] >> 4) == 6) {
+        return craft_error6_mpls(from, probe, ICMP6_TIME_EXCEEDED, 0, labels)
+    }
+    craft_error_mpls(btrace.model.ipv4_bits(from), probe, TIME_EXCEEDED, 0, labels)
 }
 
 /// Unused helper kept so quote fallbacks stay typed.

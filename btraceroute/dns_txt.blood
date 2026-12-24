@@ -1,0 +1,173 @@
+namespace btraceroute.dns_txt
+
+/// DNS TXT resource record type.
+pub const TYPE_TXT: u16 = 16
+
+/// DNS IN class.
+pub const CLASS_IN: u16 = 1
+
+/// Why a DNS message could not be encoded or decoded.
+@derive(Copy, Eq, Show)
+pub enum DnsError {
+    TooShort
+    BadName
+    Truncated
+}
+
+priv fn push_label(mut out: std.bytes.Bytes, label: str) {
+    out.push_byte(label.len().to_u8())
+    out.push_str(label)
+}
+
+/// Encode a DNS name as length-prefixed labels ending in a zero byte.
+pub fn encode_name(mut out: std.bytes.Bytes, name: str) -> () fails { DnsError } {
+    if name.len() == 0 {
+        out.push_byte(0)
+        return
+    }
+    let labels = name.split(".")
+    for lab in labels {
+        if lab.len() == 0 || lab.len() > 63 {
+            fail .BadName
+        }
+        push_label(mut out, lab)
+    }
+    out.push_byte(0)
+}
+
+/// Encode a recursive DNS TXT query.
+pub fn encode_query(id: u16, name: str) -> Vec<u8> fails { DnsError } {
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_u16_be(id)
+    out.push_u16_be(0x0100)
+    out.push_u16_be(1)
+    out.push_u16_be(0)
+    out.push_u16_be(0)
+    out.push_u16_be(0)
+    encode_name(mut out, name)?
+    out.push_u16_be(TYPE_TXT)
+    out.push_u16_be(CLASS_IN)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn read_name(bytes: [u8], start: u64) -> (str, u64) fails { DnsError } {
+    loop (off: u64 = start, jumped: bool = false, end: u64 = start, hops: u64 = 0, acc: str = "") {
+        if hops > 16 {
+            fail .BadName
+        }
+        if off >= bytes.len() {
+            fail .Truncated
+        }
+        let len = bytes[off]
+        if len == 0 {
+            let next = if jumped { end } else { off + 1 }
+            break (acc, next)
+        }
+        if (len & 0xc0) == 0xc0 {
+            if off + 1 >= bytes.len() {
+                fail .Truncated
+            }
+            let ptr = (((len & 0x3f).to_u64()) << 8) | bytes[off + 1].to_u64()
+            if ptr >= bytes.len() {
+                fail .BadName
+            }
+            let next_end = if jumped { end } else { off + 2 }
+            continue(ptr, true, next_end, hops + 1, acc)
+        }
+        if (len & 0xc0) != 0 {
+            fail .BadName
+        }
+        let n = len.to_u64()
+        if off + 1 + n > bytes.len() {
+            fail .Truncated
+        }
+        if acc.len() > 0 {
+            acc.push(".")
+        }
+        let piece = std.text.from_utf8_slice(bytes[off + 1..off + 1 + n]) ?? ""
+        acc.push(piece)
+        let next_off = off + 1 + n
+        let next_end = if jumped { end } else { next_off }
+        continue(next_off, jumped, next_end, hops, move acc)
+    }
+}
+
+priv fn skip_question(bytes: [u8], off: u64) -> u64 fails { DnsError } {
+    let named = read_name(bytes, off)?
+    let next = named.1
+    if next + 4 > bytes.len() {
+        fail .Truncated
+    }
+    next + 4
+}
+
+/// Decode TXT strings from a DNS response. Compressed names are supported.
+pub fn decode_txt(bytes: [u8]) -> Vec<str> fails { DnsError } {
+    if bytes.len() < 12 {
+        fail .TooShort
+    }
+    let qd = std.bytes.load_u16_be(bytes, 4).to_u64()
+    let an = std.bytes.load_u16_be(bytes, 6).to_u64()
+    let off = loop (i: u64 = 0, cur: u64 = 12) {
+        if i >= qd {
+            break cur
+        }
+        continue(i + 1, skip_question(bytes, cur)?)
+    }
+    loop (i: u64 = 0, cur: u64 = off, out: Vec<str> = []) {
+        if i >= an {
+            break out
+        }
+        let named = read_name(bytes, cur)?
+        let at = named.1
+        if at + 10 > bytes.len() {
+            fail .Truncated
+        }
+        let typ = std.bytes.load_u16_be(bytes, at)
+        let rdlen = std.bytes.load_u16_be(bytes, at + 8).to_u64()
+        let rdata = at + 10
+        if rdata + rdlen > bytes.len() {
+            fail .Truncated
+        }
+        if typ == TYPE_TXT {
+            let text = loop (p: u64 = 0, acc: str = "") {
+                if p >= rdlen {
+                    break acc
+                }
+                let n = bytes[rdata + p].to_u64()
+                if p + 1 + n > rdlen {
+                    break acc
+                }
+                let piece = std.text.from_utf8_slice(bytes[rdata + p + 1..rdata + p + 1 + n]) ?? ""
+                acc.push(piece)
+                continue(p + 1 + n, move acc)
+            }
+            if text.len() > 0 {
+                out.push(text)
+            }
+        }
+        continue(i + 1, rdata + rdlen, move out)
+    }
+}
+
+/// Build a DNS TXT response for tests, optionally compressing the answer name.
+priv fn encode_txt_response(id: u16, name: str, txt: str, compress: bool) -> Vec<u8> fails { DnsError } {
+    let query = encode_query(id, name)?
+    let out = std.bytes.Bytes.from_vec(move query)
+    out.put_u16_be(2, 0x8180)
+    out.put_u16_be(6, 1)
+    if compress {
+        out.push_byte(0xc0)
+        out.push_byte(12)
+    } else {
+        encode_name(mut out, name)?
+    }
+    out.push_u16_be(TYPE_TXT)
+    out.push_u16_be(CLASS_IN)
+    out.push_u32_be(60)
+    let rdlen = 1 + txt.len()
+    out.push_u16_be(rdlen.to_u16())
+    out.push_byte(txt.len().to_u8())
+    out.push_str(txt)
+    std.bytes.Bytes.into_vec(move out)
+}

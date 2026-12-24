@@ -24,6 +24,10 @@ pub struct Node {
     pub recv: u64
     pub ttls: Vec<u8>
     pub flows: Vec<u64>
+    pub mpls: Vec<btrace.model.MplsLabel> = []
+    pub nat_detected: bool = false
+    pub nat_detail: str = ""
+    pub asn: u32 = 0
 }
 
 /// Directed hop between two nodes, tagged with the flows that used it.
@@ -97,6 +101,10 @@ priv fn empty_node(id: u64, kind: NodeKind, addr: btrace.model.Ip) -> Node {
         recv: 0,
         ttls: [],
         flows: [],
+        mpls: [],
+        nat_detected: false,
+        nat_detail: "",
+        asn: 0,
     }
 }
 
@@ -163,6 +171,15 @@ priv fn add_probe_stats(move node: Node, hop: btrace.model.Hop, flow_id: u64) ->
                 max_ns = p.rtt_ns
             }
             sum += p.rtt_ns
+            if node.mpls.len() == 0 && p.mpls.len() > 0 {
+                node.mpls = p.mpls.clone()
+            }
+            if p.nat_detected {
+                node.nat_detected = true
+                if node.nat_detail.len() == 0 {
+                    node.nat_detail = p.nat_detail.clone()
+                }
+            }
         }
     }
     node.sent = sent
@@ -421,4 +438,47 @@ pub fn set_hostname(move graph: PathGraph, id: u64, name: str) -> PathGraph {
         graph.nodes[id] = move n
     }
     graph
+}
+
+/// Fill an origin ASN on a graph node. `0` means unresolved.
+pub fn set_asn(move graph: PathGraph, id: u64, asn: u32) -> PathGraph {
+    if id < graph.nodes.len() {
+        let n = graph.nodes[id].clone()
+        n.asn = asn
+        graph.nodes[id] = move n
+    }
+    graph
+}
+
+/// Compact hop-card tags: `MPLS 104200`, `NAT`, `AS13335`.
+pub fn node_tags(node: Node) -> str {
+    let s = ""
+    if node.mpls.len() > 0 {
+        s.push("MPLS ")
+        s.push(btrace.mpls.stack_compact(node.mpls))
+    }
+    if node.nat_detected {
+        if s.len() > 0 {
+            s.push(" ")
+        }
+        s.push("NAT")
+    }
+    if node.asn != 0 {
+        if s.len() > 0 {
+            s.push(" ")
+        }
+        s.push("AS")
+        s.push_u64(node.asn.to_u64())
+    }
+    s
+}
+
+/// True when any node on the path saw a NAT rewrite.
+pub fn path_nat(graph: PathGraph) -> bool {
+    for n in graph.nodes {
+        if n.nat_detected {
+            return true
+        }
+    }
+    false
 }

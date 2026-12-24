@@ -1,0 +1,62 @@
+namespace btraceroute.asn
+
+test "IPv4 Team Cymru query name reverses the octets" {
+    assert query_name(btrace.model.ipv4(0x01010101)) == "1.1.1.1.origin.asn.cymru.com"
+    assert query_name(btrace.model.ipv4(0x08080808)) == "8.8.8.8.origin.asn.cymru.com"
+    assert query_name(btrace.model.ipv4(0xc0000237)) == "55.2.0.192.origin.asn.cymru.com"
+}
+
+test "IPv6 Team Cymru query name reverses address nibbles" {
+    let ip = btrace.model.parse_ip("2001:db8::1")?
+    let name = query_name(ip)
+    assert name.ends_with(".origin6.asn.cymru.com")
+    assert name.starts_with("1.0.0.0.")
+    assert name.contains(".8.b.d.0.1.0.0.2.origin6.asn.cymru.com")
+}
+
+test "Team Cymru TXT parsing reads the origin ASN" {
+    assert parse_cymru("13335 | 1.1.1.0/24 | AU | apnic | 2011-08-11") == 13335
+    assert parse_cymru("AS15169 | 8.8.8.0/24 | US | arin | 1992-12-01") == 15169
+    assert parse_cymru("") == 0
+}
+
+test "private, loopback, and link-local addresses skip ASN queries" {
+    assert skip_addr(btrace.model.ipv4(0x0a000001))
+    assert skip_addr(btrace.model.ipv4(0x7f000001))
+    assert skip_addr(btrace.model.ipv4(0xc0a80001))
+    assert skip_addr(btrace.model.ipv4(0xac100001))
+    assert skip_addr(btrace.model.unspecified())
+    assert skip_addr(btrace.model.parse_ip("::1")?)
+    assert skip_addr(btrace.model.parse_ip("fe80::1")?)
+    assert skip_addr(btrace.model.parse_ip("fd00::1")?)
+    assert !skip_addr(btrace.model.ipv4(0x01010101))
+    assert !skip_addr(btrace.model.parse_ip("2001:db8::1")?)
+}
+
+test "ASN cache returns a hit without a second lookup" {
+    let table = Map.new()
+    table.insert("1.1.1.1", 13335)
+    provide { AsnLookup.Fake(table) } {
+        let cache = Cache.new()
+        let first = lookup_cached(mut cache, btrace.model.ipv4(0x01010101), true)
+        let second = lookup_cached(mut cache, btrace.model.ipv4(0x01010101), true)
+        assert first == 13335
+        assert second == 13335
+        assert cache.seen.len() == 1
+        assert lookup_cached(mut cache, btrace.model.ipv4(0x01010101), false) == 0
+    }
+}
+
+test "disabled or failed ASN lookups fail open" {
+    provide { AsnLookup.Fake(Map.new()) } {
+        let cache = Cache.new()
+        assert lookup_cached(mut cache, btrace.model.ipv4(0x08080808), true) == 0
+        assert lookup_cached(mut cache, btrace.model.ipv4(0x7f000001), true) == 0
+    }
+}
+
+test "resolv.conf parser reads the first nameserver and falls back" {
+    assert nameserver_from("nameserver 9.9.9.9\nnameserver 1.1.1.1\n") == "9.9.9.9"
+    assert nameserver_from("# empty\n") == FALLBACK_NS
+}
+

@@ -2,7 +2,7 @@ namespace btraceroute
 
 /// Program entry: parse argv, resolve the target, run Paris flows, print text, JSON, or the live graph.
 pub fn main() -> u8 needs { std.sys.Host, std.os.Libc } {
-    provide { std.os.Libc, btraceroute.rdns.NameSys } {
+    provide { std.os.Libc, btraceroute.rdns.NameSys, btraceroute.asn.AsnLookup.Live } {
         try {
             run()?
         } catch {
@@ -51,7 +51,7 @@ pub fn main() -> u8 needs { std.sys.Host, std.os.Libc } {
     }
 }
 
-fn run() -> u8 needs { std.sys.Host, std.os.Libc, btraceroute.rdns.NameSys } fails { cli.Usage, btrace.model.ConfigError, btrace.engine.EngineError, btrace.probe_io.ProbeError, std.sys.DnsError, std.sys.IoError, std.Malformed } {
+fn run() -> u8 needs { std.sys.Host, std.os.Libc, btraceroute.rdns.NameSys, btraceroute.asn.AsnLookup } fails { cli.Usage, btrace.model.ConfigError, btrace.engine.EngineError, btrace.probe_io.ProbeError, std.sys.DnsError, std.sys.IoError, std.Malformed } {
     let args = btraceroute.cli.parse(std.os.args())?
     let cfg = btraceroute.cli.to_config(args)?
     let dest = resolve_target(args.target, cfg.family)?
@@ -86,6 +86,8 @@ fn run() -> u8 needs { std.sys.Host, std.os.Libc, btraceroute.rdns.NameSys } fai
     let result = outcome.result
     let stopped = outcome.stopped
     result.target_name = args.target.clone()
+    let asn_cache = btraceroute.asn.Cache.new()
+    let result = btraceroute.asn.with_asn(move result, mut asn_cache, args.asn)
     if args.snapshot.len() > 0 {
         btraceroute.export.write_snapshot(result.clone(), args.snapshot, args.target, !args.no_dns)?
     }
@@ -121,7 +123,7 @@ struct LiveOutcome {
     snaps: Vec<btrace.engine.TraceResult>
 }
 
-priv fn run_live(args: btraceroute.cli.Args, dest: btrace.model.Ip, cfg: btrace.model.Config) -> LiveOutcome needs { std.sys.Host, std.os.Libc, btraceroute.rdns.NameSys } fails { btrace.engine.EngineError, btrace.probe_io.ProbeError, std.sys.IoError } {
+priv fn run_live(args: btraceroute.cli.Args, dest: btrace.model.Ip, cfg: btrace.model.Config) -> LiveOutcome needs { std.sys.Host, std.os.Libc, btraceroute.rdns.NameSys, btraceroute.asn.AsnLookup } fails { btrace.engine.EngineError, btrace.probe_io.ProbeError, std.sys.IoError } {
     let watcher = btraceroute.live.open_watch()?
     let state = try {
         btrace.probe_io.open_live_shared(dest, cfg.proto)?

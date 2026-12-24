@@ -63,6 +63,9 @@ pub fn render_result(result: btrace.engine.TraceResult, target_name: str, mut ca
         out.push(render_merged(hop, mut cache, view))
     }
     out.push(render_paths(result, mut cache, view))
+    if result.nat_detected {
+        out.push(btraceroute.style.paint(color, btraceroute.style.SCARLET, "NAT detected: a hop rewrote the quoted source address, port, or checksum\n"))
+    }
     out
 }
 
@@ -114,7 +117,8 @@ priv fn render_responder(ttl: u8, r: btrace.model.Responder, branch: bool, first
     let ip = btrace.model.ip_text(r.addr)
     let name = btraceroute.rdns.lookup(mut cache, r.addr, view_dns(view))
     let host = host_label(name, ip)
-    line.push(btraceroute.style.paint(color, btraceroute.style.BONE, pad_right(host, 48)))
+    let tagged = host_tags(host, r)
+    line.push(btraceroute.style.paint(color, btraceroute.style.BONE, pad_right(tagged, 48)))
     line.push("  ")
     let loss = btrace.stats.loss_text(r.loss_pct)
     let loss_color = if r.recv == 0 || r.loss_pct > 0.0 { btraceroute.style.CRIMSON } else { btraceroute.style.ASH }
@@ -142,6 +146,23 @@ priv fn render_responder(ttl: u8, r: btrace.model.Responder, branch: bool, first
     }
     line.push("\n")
     line
+}
+
+priv fn host_tags(host: str, r: btrace.model.Responder) -> str {
+    let s = host.clone()
+    if r.asn != 0 {
+        s.push(" [AS")
+        s.push_u64(r.asn.to_u64())
+        s.push("]")
+    }
+    if r.mpls.len() > 0 {
+        s.push(" ")
+        s.push(btrace.mpls.stack_tag(r.mpls))
+    }
+    if r.nat_detected {
+        s.push(" [NAT]")
+    }
+    s
 }
 
 priv fn host_label(name: str, ip: str) -> str {

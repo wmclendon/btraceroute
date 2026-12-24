@@ -32,8 +32,17 @@ pub enum HopKind {
     Destination
 }
 
-/// One probe outcome.
+/// One MPLS label stack entry decoded from an RFC 4950 ICMP extension.
 @derive(Copy, Eq, Show, std.Json)
+pub struct MplsLabel {
+    pub label: u32
+    pub exp: u8
+    pub s: bool
+    pub ttl: u8
+}
+
+/// One probe outcome.
+@derive(Eq, Show, std.Json)
 pub struct ProbeResult {
     pub probe_idx: u64
     pub replied: bool
@@ -41,6 +50,9 @@ pub struct ProbeResult {
     pub rtt_ns: u64
     pub kind: HopKind
     pub code: u8
+    pub mpls: Vec<MplsLabel> = []
+    pub nat_detected: bool = false
+    pub nat_detail: str = ""
 }
 
 /// Aggregated results for one TTL.
@@ -84,6 +96,10 @@ pub struct Responder {
     pub min_ns: u64
     pub avg_ns: u64
     pub max_ns: u64
+    pub mpls: Vec<MplsLabel> = []
+    pub nat_detected: bool = false
+    pub nat_detail: str = ""
+    pub asn: u32 = 0
 }
 
 /// Merged per-TTL view across every Paris flow.
@@ -252,7 +268,7 @@ pub fn silent_hop(ttl: u8, probes: u64) -> Hop {
         if i >= probes {
             break Hop { ttl, probes: results, kind: .Silent, addr: unspecified() }
         }
-        results.push(ProbeResult { probe_idx: i, replied: false, addr: unspecified(), rtt_ns: 0, kind: .Silent, code: 0 })
+        results.push(ProbeResult { probe_idx: i, replied: false, addr: unspecified(), rtt_ns: 0, kind: .Silent, code: 0, mpls: [], nat_detected: false, nat_detail: "" })
         continue(i + 1, move results)
     }
 }

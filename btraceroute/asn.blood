@@ -1,0 +1,296 @@
+namespace btraceroute.asn
+
+/// Per-lookup DNS timeout.
+pub const LOOKUP_NS: u64 = 500_000_000
+
+/// Fallback resolver when `/etc/resolv.conf` has no nameserver.
+pub const FALLBACK_NS: str = "1.1.1.1"
+
+/// Injectable origin-ASN lookup.
+pub service AsnLookup {
+    fn lookup(addr: btrace.model.Ip) -> u32;
+}
+
+/// In-memory ASN cache keyed by IP text. `0` means unresolved.
+pub struct Cache {
+    pub values: Map<str, u32>
+    pub seen: Map<str, bool>
+}
+
+/// Empty ASN cache.
+pub fn Cache.new() -> Cache {
+    Cache { values: Map.new(), seen: Map.new() }
+}
+
+/// True when `addr` is private, loopback, link-local, unique-local, or unspecified.
+pub fn skip_addr(addr: btrace.model.Ip) -> bool {
+    if btrace.model.is_unspecified(addr) {
+        return true
+    }
+    if btrace.model.is_v6(addr) {
+        let b = btrace.model.ipv6_bytes(addr)
+        if b[0] == 0 && b[1] == 0 && b[2] == 0 && b[3] == 0 && b[4] == 0 && b[5] == 0 && b[6] == 0 && b[7] == 0 && b[8] == 0 && b[9] == 0 && b[10] == 0 && b[11] == 0 && b[12] == 0 && b[13] == 0 && b[14] == 0 && b[15] == 1 {
+            return true
+        }
+        if (b[0] & 0xfe) == 0xfc {
+            return true
+        }
+        if b[0] == 0xfe && (b[1] & 0xc0) == 0x80 {
+            return true
+        }
+        if b[0] == 0xff {
+            return true
+        }
+        return false
+    }
+    let bits = btrace.model.ipv4_bits(addr)
+    let a = (bits >> 24) & 0xff
+    let b = (bits >> 16) & 0xff
+    if a == 0 || a == 10 || a == 127 || a >= 224 {
+        return true
+    }
+    if a == 169 && b == 254 {
+        return true
+    }
+    if a == 192 && b == 168 {
+        return true
+    }
+    if a == 172 && b >= 16 && b <= 31 {
+        return true
+    }
+    false
+}
+
+priv fn hex_nibble(v: u8) -> str {
+    let alphabet = "0123456789abcdef"
+    let i = (v & 0xf).to_u64()
+    alphabet[i..i + 1].clone()
+}
+
+/// Team Cymru origin query name for `addr`.
+pub fn query_name(addr: btrace.model.Ip) -> str {
+    if btrace.model.is_v6(addr) {
+        let b = btrace.model.ipv6_bytes(addr)
+        let s = ""
+        loop (i: u64 = 0, out: str = s) {
+            if i >= 16 {
+                out.push("origin6.asn.cymru.com")
+                break out
+            }
+            let oct = b[15 - i]
+            out.push(hex_nibble(oct))
+            out.push(".")
+            out.push(hex_nibble(oct >> 4))
+            out.push(".")
+            continue(i + 1, move out)
+        }
+    } else {
+        let bits = btrace.model.ipv4_bits(addr)
+        let s = ""
+        s.push_u64((bits & 0xff).to_u64())
+        s.push(".")
+        s.push_u64(((bits >> 8) & 0xff).to_u64())
+        s.push(".")
+        s.push_u64(((bits >> 16) & 0xff).to_u64())
+        s.push(".")
+        s.push_u64(((bits >> 24) & 0xff).to_u64())
+        s.push(".origin.asn.cymru.com")
+        s
+    }
+}
+
+/// Parse a Team Cymru TXT record such as `"13335 | 1.1.1.0/24 | AU | apnic | 2011-08-11"`.
+pub fn parse_cymru(txt: str) -> u32 {
+    let trimmed = txt.trim()
+    let parts = trimmed.split("|")
+    if parts.len() == 0 {
+        return 0
+    }
+    let head = parts[0].trim()
+    let tokens = head.split(" ")
+    loop (i: u64 = 0) {
+        if i >= tokens.len() {
+            break 0
+        }
+        let tok = tokens[i].trim()
+        if tok.len() == 0 {
+            continue(i + 1)
+        }
+        let digits = if tok.starts_with("AS") || tok.starts_with("as") { tok[2..].clone() } else { tok.clone() }
+        let parsed = std.num.parse_u64(digits) ?? 0
+        if parsed > 0 && parsed <= 4294967295 {
+            break parsed.to_u32()
+        }
+        continue(i + 1)
+    }
+}
+
+/// First nameserver from `resolv.conf` text, or `1.1.1.1`.
+pub fn nameserver_from(text: str) -> str {
+    let lines = text.lines()
+    for line in lines {
+        let t = line.trim()
+        if t.starts_with("nameserver") {
+            let rest = t[10..].trim()
+            let bits = rest.split(" ")
+            if bits.len() > 0 && bits[0].len() > 0 {
+                return bits[0].clone()
+            }
+        }
+    }
+    FALLBACK_NS
+}
+
+priv fn load_nameserver() -> str needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("/etc/resolv.conf") ?? ""
+    nameserver_from(text)
+}
+
+priv fn live_query(name: str) -> u32 needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
+    if std.os.target() is .Windows {
+        return 0
+    }
+    let ns = load_nameserver()
+    let ip = btrace.model.parse_ip(ns) ?? btrace.model.ipv4(0x01010101)
+    let query = btraceroute.dns_txt.encode_query(0x6201, name) ?? []
+    if query.len() == 0 {
+        return 0
+    }
+    let raw = std.os.Libc.socket(std.os.AF_INET, std.os.SOCK_DGRAM, std.os.IPPROTO_UDP) catch {
+        err => {
+            let _ = err
+            return 0
+        },
+    }
+    let fd = std.os.from_raw(raw)
+    defer std.os.close_quiet(move fd)
+    try { std.os.fcntl_nonblocking(raw, true)? } catch {
+        err => {
+            let _ = err
+            return 0
+        },
+    }
+    let addr = std.sys.SocketAddr.from_ip(btrace.model.to_sys(ip), 53)
+    try { std.os.send_to(fd, addr, query)? } catch {
+        err => {
+            let _ = err
+            return 0
+        },
+    }
+    let deadline = std.sys.Clock.now() + LOOKUP_NS
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            break 0
+        }
+        let remain_ms = ((deadline - now) / 1_000_000).to_i32()
+        let timeout_ms = if remain_ms <= 0 { 1 } else { remain_ms }
+        let batch = std.os.poll_batch(raw, std.os.POLLIN)
+        let ready = std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), timeout_ms) catch {
+            err => {
+                let _ = err
+                return 0
+            },
+        }
+        if ready == 0 {
+            continue
+        }
+        let buf: [u8; 512] = [0; 512]
+        let got = std.os.recv_from_slice(fd, mut buf) catch {
+            err => {
+                let _ = err
+                return 0
+            },
+        }
+        if got.len < 12 {
+            continue
+        }
+        let txts = btraceroute.dns_txt.decode_txt(buf[0..got.len]) ?? []
+        if txts.len() == 0 {
+            break 0
+        }
+        break parse_cymru(txts[0])
+    }
+}
+
+/// Look up `addr`, using `cache`. Private addresses and failures return 0.
+pub fn lookup_cached(mut cache: Cache, addr: btrace.model.Ip, enabled: bool) -> u32 needs { AsnLookup } {
+    if !enabled || skip_addr(addr) {
+        return 0
+    }
+    let key = btrace.model.ip_text(addr)
+    if cache.seen.get_cloned(key) is .Some(_) {
+        return cache.values.get_cloned(key) ?? 0
+    }
+    let asn = AsnLookup.lookup(addr)
+    cache.seen.insert(key.clone(), true)
+    cache.values.insert(key, asn)
+    asn
+}
+
+/// Live Team Cymru DNS TXT lookups. Timeouts and offline resolvers fail open.
+pub layer AsnLookup.Live: AsnLookup needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
+    fn lookup(addr: btrace.model.Ip) -> u32 {
+        if skip_addr(addr) {
+            return 0
+        }
+        live_query(query_name(addr))
+    }
+}
+
+/// Scripted ASN table for rootless tests.
+pub layer AsnLookup.Fake(table: Map<str, u32>): AsnLookup {
+    fn lookup(addr: btrace.model.Ip) -> u32 {
+        if skip_addr(addr) {
+            return 0
+        }
+        table.get_cloned(btrace.model.ip_text(addr)) ?? 0
+    }
+}
+
+/// Fill origin ASNs on graph nodes and merged hop responders.
+pub fn with_asn(move result: btrace.engine.TraceResult, mut cache: Cache, enabled: bool) -> btrace.engine.TraceResult needs { AsnLookup } {
+    if !enabled {
+        return result
+    }
+    loop (i: u64 = 0, g: btrace.graph.PathGraph = result.graph.clone()) {
+        if i >= g.nodes.len() {
+            result.graph = g
+            break
+        }
+        let n = g.nodes[i].clone()
+        if !(n.kind is .Silent) && !btrace.model.is_unspecified(n.addr) {
+            let asn = lookup_cached(mut cache, n.addr, true)
+            g = btrace.graph.set_asn(move g, n.id, asn)
+        }
+        continue(i + 1, move g)
+    }
+    loop (h: u64 = 0) {
+        if h >= result.hops.len() {
+            break
+        }
+        let hop = result.hops[h].clone()
+        loop (r: u64 = 0) {
+            if r >= hop.responders.len() {
+                break
+            }
+            let resp = hop.responders[r].clone()
+            resp.asn = lookup_cached(mut cache, resp.addr, true)
+            hop.responders[r] = move resp
+            continue(r + 1)
+        }
+        result.hops[h] = move hop
+        continue(h + 1)
+    }
+    result
+}
+
+/// `AS13335` text, or empty when unresolved.
+pub fn tag(asn: u32) -> str {
+    if asn == 0 {
+        return ""
+    }
+    let s = "AS"
+    s.push_u64(asn.to_u64())
+    s
+}

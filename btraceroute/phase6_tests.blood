@@ -1,0 +1,77 @@
+namespace btraceroute
+
+priv fn hop(ttl: u8, addr: btrace.model.Ip, kind: btrace.model.HopKind) -> btrace.probe_io.ScriptHop {
+    btrace.probe_io.ScriptHop { ttl, addr, rtt_ns: 1_000_000, kind, code: 0, drop_mask: 0 }
+}
+
+priv fn flow_hop(ttl: u8, flow_id: u64, addr: btrace.model.Ip, kind: btrace.model.HopKind) -> btrace.probe_io.ScriptHop {
+    btrace.probe_io.ScriptHop { ttl, addr, rtt_ns: 2_000_000, kind, code: 0, drop_mask: 0, flow_id, any_flow: false }
+}
+
+test "Fake ECMP topology surfaces MPLS, NAT, and --asn across text, JSON, Unicode, PNG, and SVG" {
+    let hops: Vec<btrace.probe_io.ScriptHop> = []
+    hops.push(btrace.probe_io.ScriptHop {
+        ttl: 1,
+        addr: btrace.model.ipv4(0x01010101),
+        rtt_ns: 1_000_000,
+        kind: .TimeExceeded,
+        code: 0,
+        drop_mask: 0,
+        mpls: [btrace.model.MplsLabel { label: 104200, exp: 0, s: true, ttl: 1 }],
+        nat_src: true,
+    })
+    hops.push(flow_hop(2, 0, btrace.model.ipv4(0x08080808), .TimeExceeded))
+    hops.push(flow_hop(2, 1, btrace.model.ipv4(0x09090909), .TimeExceeded))
+    hops.push(hop(3, btrace.model.ipv4(0x01020304), .Destination))
+    let topo = btrace.probe_io.Topology { src: btrace.model.ipv4(0x0a000002), hops }
+    let cfg = btrace.model.Config.default()
+    cfg.flows = 2
+    cfg.max_ttl = 6
+    cfg.probes = 1
+    cfg.wait_ns = 1_000_000
+    let table = Map.new()
+    table.insert("1.1.1.1", 13335)
+    table.insert("8.8.8.8", 15169)
+    table.insert("9.9.9.9", 19281)
+    table.insert("1.2.3.4", 64496)
+    provide { std.sys.Clock.Live, btrace.probe_io.ProbeIo.Fake(btrace.probe_io.fake_shared(topo, .Udp, btrace.model.ipv4(0x01020304))), btraceroute.rdns.NameSys, btraceroute.asn.AsnLookup.Fake(table) } {
+        let traced = btrace.engine.trace_flows(btrace.model.ipv4(0x01020304), cfg)?
+        let asn_cache = btraceroute.asn.Cache.new()
+        let result = btraceroute.asn.with_asn(traced, mut asn_cache, true)
+        assert result.reached
+        assert result.nat_detected
+        assert result.graph.paths.len() == 2
+        assert result.hops[0].responders[0].mpls.len() == 1
+        assert result.hops[0].responders[0].mpls[0].label == 104200
+        assert result.hops[0].responders[0].nat_detected
+        assert result.hops[0].responders[0].asn == 13335
+        let cache = btraceroute.rdns.Cache.new()
+        let text = btraceroute.render_text.render_result(result, "phase6.test", mut cache, .Plain)
+        assert text.contains("[MPLS: L=104200 E=0 S=1 TTL=1]")
+        assert text.contains("[NAT]")
+        assert text.contains("[AS13335]")
+        assert text.contains("NAT detected")
+        let json_cache = btraceroute.rdns.Cache.new()
+        let json = btraceroute.render_json.render(result.clone(), "phase6.test", mut json_cache, false)
+        assert json.contains("\"nat_detected\": true")
+        assert json.contains("\"asn\": 13335")
+        assert json.contains("\"label\": 104200")
+        let graph_cache = btraceroute.rdns.Cache.new()
+        let uni = btraceroute.render_graph.render(result.graph, "phase6.test", mut graph_cache, btraceroute.render_graph.Options { ascii: false, color: false, width: 120, dns: false })
+        assert uni.contains("MPLS 104200")
+        assert uni.contains("NAT")
+        assert uni.contains("AS13335")
+        let png_cache = btraceroute.rdns.Cache.new()
+        let png = btraceroute.render_pixel.render_png(result, "phase6.test", mut png_cache, false)
+        assert png.len() > 8
+        assert png[0] == 0x89
+        provide { std.sys.Host } {
+            std.sys.Fs.write("/opt/cursor/artifacts/btraceroute_phase6_mpls_nat_asn.png", png)?
+        }
+        let svg_cache = btraceroute.rdns.Cache.new()
+        let svg = btraceroute.render_svg.render(result, "phase6.test", mut svg_cache, false)
+        assert svg.contains("MPLS 104200")
+        assert svg.contains("NAT")
+        assert svg.contains("AS13335")
+    }
+}

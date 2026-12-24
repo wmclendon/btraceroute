@@ -763,6 +763,10 @@ priv fn node_subline(node: btrace.graph.Node, secondary: str) -> str {
     s
 }
 
+priv fn tag_color(node: btrace.graph.Node) -> Rgba {
+    if node.nat_detected { scarlet() } else { ember() }
+}
+
 /// Render `graph` into an RGBA canvas.
 pub fn render_canvas(result: btrace.engine.TraceResult, target_name: str, mut cache: btraceroute.rdns.Cache, dns: bool) -> Canvas needs { btraceroute.rdns.NameSys } {
     render_canvas_pulse(result, target_name, mut cache, dns, .None)
@@ -826,8 +830,20 @@ pub fn render_canvas_pulse(result: btrace.engine.TraceResult, target_name: str, 
         let primary = ellipsize(host_primary(node, mut cache, dns), max_chars)
         draw_text(mut canvas, primary, (p.card_x + 34.0).to_i64(), (p.card_y + 8.0).to_i64(), bone(), 1)
         let secondary = host_secondary(node, primary)
-        let sub = ellipsize(node_subline(node, secondary), max_chars + 2)
+        let budget = max_chars + 2
+        let sub = ellipsize(node_subline(node, secondary), budget)
         draw_text(mut canvas, sub, (p.card_x + 10.0).to_i64(), (p.card_y + 36.0).to_i64(), ash(), 1)
+        let extra = btrace.graph.node_tags(node)
+        if extra.len() > 0 {
+            let used = std.text.char_count(sub)
+            if budget > used + 2 {
+                let tagged = "  "
+                tagged.push(extra)
+                let shown = ellipsize(tagged, budget - used)
+                let x = p.card_x + 10.0 + used.to_f64() * 8.0
+                draw_text(mut canvas, shown, x.to_i64(), (p.card_y + 36.0).to_i64(), tag_color(node), 1)
+            }
+        }
         continue(i + 1)
     }
     draw_legend(mut canvas)

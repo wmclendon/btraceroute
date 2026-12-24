@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.0-alpha.7 — 2026-12-24
+
+MPLS label-stack decoding, NAT detection warnings, opt-in per-hop ASN lookups, and a Windows feasibility stub.
+
+- ICMPv4 and ICMPv6 Time Exceeded / Destination Unreachable parsers read RFC 4884 multi-part extensions, including the Length field in 32-bit words and the legacy 128-byte original-datagram offset when Length is 0 and the packet is longer than 136 bytes. A version-2 extension header must pass an RFC 1071 checksum. Class 1 C-Type 1 objects decode into `{ label, exp, s, ttl }` and are stored on probe replies and `PathGraph` nodes.
+- Text output prints `[MPLS: L=104200 E=0 S=1 TTL=1]` or stacked `[MPLS: L=100/200]`. JSON hop and node records include an `mpls` array. Unicode/ASCII graphs, blood-drop PNG, and SVG print a compact `MPLS 104200` badge on the hop card.
+- Quoted inner packets are compared with the probe that was sent. A rewritten source IP, source port, UDP checksum, or ICMP identifier/checksum sets `nat_detected`. Probe matching still succeeds after those rewrites by using destination IP, destination port, and probe identity. Text output tags `[NAT]` and prints a path summary; JSON sets `nat_detected` on the node and the top-level document; graphs print a scarlet `NAT` tag.
+- `--asn` is off by default. When set, each unique public hop IP is looked up once through Team Cymru origin TXT (`d.c.b.a.origin.asn.cymru.com` or nibble-reversed `origin6.asn.cymru.com`). Private and special-use addresses are skipped. The resolver comes from `/etc/resolv.conf` or `1.1.1.1:53`, lookups time out at 500 ms, and failures fail open. Text prints `[AS13335]`, graphs print `AS13335`, and JSON records `asn` as a `u32` (`0` means none).
+- Blood `0.0.22` can name the Windows target and Winsock constants, but `std.os.Libc.socket` / `setsockopt` / `getsockname` / `poll` remain POSIX-only. Live Windows traces fail with an explicit error. `blood build --target windows-x64 --emit ir` succeeds; producing a Windows `.exe` needs `lld-link` and the MSVC SDK. Linux and macOS builds are unchanged.
+- Rootless tests cover MPLS parsing (single label, multi-label stack, legacy offset, bad checksum, non-MPLS objects, IPv4 and IPv6), NAT detection, ASN query names, DNS TXT encode/decode with compressed names, Team Cymru parsing, cache hits, fail-open lookups, and a Fake ECMP topology that renders MPLS, NAT, and `--asn` across text, JSON, Unicode, PNG, and SVG.
+
 ## 0.1.0-alpha.6 — 2026-12-24
 
 SVG snapshots, animated GIF export, and a live artery pulse.

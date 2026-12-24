@@ -1,0 +1,15 @@
+namespace btraceroute.dns_txt
+
+test "DNS TXT query encode and compressed response decode round-trip" {
+    let name = "1.1.1.1.origin.asn.cymru.com"
+    let query = encode_query(0x1234, name)?
+    assert query.len() > 12
+    let plain = encode_txt_response(0x1234, name, "13335 | 1.1.1.0/24 | AU | apnic | 2011-08-11", false)?
+    let compressed = encode_txt_response(0x1234, name, "13335 | 1.1.1.0/24 | AU | apnic | 2011-08-11", true)?
+    let a = decode_txt(plain)?
+    let b = decode_txt(compressed)?
+    assert a.len() == 1
+    assert b.len() == 1
+    assert a[0] == "13335 | 1.1.1.0/24 | AU | apnic | 2011-08-11"
+    assert b[0] == "13335 | 1.1.1.0/24 | AU | apnic | 2011-08-11"
+}

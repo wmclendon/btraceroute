@@ -32,12 +32,19 @@ pub const EACCES: i32 = 13
 
 /// Platform `AF_INET6`.
 pub fn af_inet6() -> i32 {
-    if std.os.target() is .MacOs { 30 } else { 10 }
+    match std.os.target() {
+        .MacOs => 30,
+        .Windows => 23,
+        .Linux | .Wasm => 10,
+    }
 }
 
 /// Platform `IPV6_UNICAST_HOPS`.
 pub fn ipv6_unicast_hops() -> i32 {
-    if std.os.target() is .MacOs { 4 } else { 16 }
+    match std.os.target() {
+        .MacOs | .Windows => 4,
+        .Linux | .Wasm => 16,
+    }
 }
 
 /// Platform `sockaddr_in6` length.
@@ -47,17 +54,32 @@ pub fn sockaddr_in6_len() -> u32 {
 
 /// Platform `IP_TTL` socket option.
 pub fn ip_ttl() -> i32 {
-    if std.os.target() is .MacOs { 4 } else { 2 }
+    match std.os.target() {
+        .MacOs | .Windows => 4,
+        .Linux | .Wasm => 2,
+    }
 }
 
 /// Platform `IP_HDRINCL` socket option.
 pub fn ip_hdrincl() -> i32 {
-    if std.os.target() is .MacOs { 2 } else { 3 }
+    match std.os.target() {
+        .MacOs | .Windows => 2,
+        .Linux | .Wasm => 3,
+    }
 }
 
 /// `NI_NAMEREQD` for `getnameinfo`.
 pub fn ni_namereqd() -> i32 {
-    if std.os.target() is .MacOs { 4 } else { 8 }
+    match std.os.target() {
+        .MacOs => 4,
+        .Windows => 4,
+        .Linux | .Wasm => 8,
+    }
+}
+
+/// True when this build targets Windows.
+pub fn is_windows() -> bool {
+    std.os.target() is .Windows
 }
 
 /// True when `code` is a raw-socket privilege failure.
@@ -72,11 +94,19 @@ pub fn prepare_hdrincl(mut pkt: Vec<u8>) {
     }
 }
 
+/// Windows `WSAEACCES`.
+pub const WSAEACCES: i32 = 10013
+
+/// True when `code` is a raw-socket privilege failure.
+pub fn is_permission_code(code: i32) -> bool {
+    is_permission(code) || code == WSAEACCES
+}
+
 /// Human-readable privilege hint for the current OS.
 pub fn privilege_hint() -> str {
-    if std.os.target() is .MacOs {
-        "btraceroute needs root on macOS: sudo btraceroute ..."
-    } else {
-        "btraceroute needs root or CAP_NET_RAW: sudo setcap cap_net_raw+ep $(which btraceroute)"
+    match std.os.target() {
+        .MacOs => "btraceroute needs root on macOS: sudo btraceroute ...",
+        .Windows => "Windows live traceroute is not supported in Blood 0.0.22: Administrator raw sockets and Winsock poll are unverified",
+        .Linux | .Wasm => "btraceroute needs root or CAP_NET_RAW: sudo setcap cap_net_raw+ep $(which btraceroute)",
     }
 }

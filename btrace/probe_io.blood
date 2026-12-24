@@ -17,7 +17,7 @@ pub struct Reply {
 /// One scripted hop for `ProbeIo.Fake`.
 /// `any_flow` (default) applies the hop to every Paris flow. Set `any_flow: false`
 /// and `flow_id` to steer one ECMP branch.
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub struct ScriptHop {
     pub ttl: u8
     pub addr: btrace.model.Ip
@@ -27,6 +27,9 @@ pub struct ScriptHop {
     pub drop_mask: u64
     pub flow_id: u64 = 0
     pub any_flow: bool = true
+    pub mpls: Vec<btrace.model.MplsLabel> = []
+    pub nat_src: bool = false
+    pub nat_sport: bool = false
 }
 
 /// Scripted topology replayed without raw sockets.
@@ -73,7 +76,7 @@ priv fn blank_live(send_raw: i32, recv_raw: i32, recv_tcp: i32, dest: btrace.mod
 }
 
 priv fn io_detail(err: std.os.Errno) -> ProbeError {
-    if btrace.sys_sock.is_permission(err.code) {
+    if btrace.sys_sock.is_permission_code(err.code) {
         .PermissionDenied
     } else {
         .Io { detail: err.name() }
@@ -84,7 +87,14 @@ priv fn socket_addr(ip: btrace.model.Ip, port: u16) -> std.sys.SocketAddr {
     std.sys.SocketAddr.from_ip(btrace.model.to_sys(ip), port)
 }
 
+priv fn windows_unsupported() -> str {
+    "Windows live traceroute is not supported: Blood 0.0.22 has no Winsock poll, and Administrator raw sockets are unverified"
+}
+
 priv fn discover_src(dest: btrace.model.Ip) -> btrace.model.Ip needs { std.os.Libc } fails { ProbeError } {
+    if std.os.target() is .Windows {
+        fail .Io { detail: windows_unsupported() }
+    }
     let v6 = btrace.model.is_v6(dest)
     let family = if v6 { btrace.sys_sock.af_inet6() } else { std.os.AF_INET }
     let raw = std.os.Libc.socket(family, std.os.SOCK_DGRAM, std.os.IPPROTO_UDP) catch {
@@ -112,6 +122,9 @@ priv fn discover_src(dest: btrace.model.Ip) -> btrace.model.Ip needs { std.os.Li
 }
 
 priv fn open_live(dest: btrace.model.Ip, proto: btrace.model.Proto) -> LiveState needs { std.os.Libc } fails { ProbeError } {
+    if std.os.target() is .Windows {
+        fail .Io { detail: windows_unsupported() }
+    }
     let v6 = btrace.model.is_v6(dest)
     let recv_raw = if v6 {
         std.os.Libc.socket(btrace.sys_sock.af_inet6(), btrace.sys_sock.SOCK_RAW, btrace.sys_sock.IPPROTO_ICMPV6) catch {
@@ -217,6 +230,9 @@ priv fn live_src(state: Shared<Mutex<LiveState>>) -> btrace.model.Ip {
 }
 
 priv fn set_hops(fd: i32, v6: bool, ttl: u8) -> () needs { std.os.Libc } fails { ProbeError } {
+    if std.os.target() is .Windows {
+        fail .Io { detail: windows_unsupported() }
+    }
     let rc = if v6 {
         try { std.os.Libc.setsockopt(fd, btrace.sys_sock.IPPROTO_IPV6, btrace.sys_sock.ipv6_unicast_hops(), std.os.SockOpt { value: ttl.to_i32() }, 4)? } catch {
             err => fail io_detail(err),
@@ -232,6 +248,9 @@ priv fn set_hops(fd: i32, v6: bool, ttl: u8) -> () needs { std.os.Libc } fails {
 }
 
 priv fn live_send(state: Shared<Mutex<LiveState>>, dest: btrace.model.Ip, ttl: u8, packet: [u8]) -> () needs { std.os.Libc, std.sys.Clock } fails { ProbeError } {
+    if std.os.target() is .Windows {
+        fail .Io { detail: windows_unsupported() }
+    }
     Shared.with_mutex(state) { mut live =>
         let v6 = btrace.model.is_v6(dest)
         if live.proto is .Icmp {
@@ -296,6 +315,9 @@ priv fn peer_ip(info: std.sys.DatagramInfo) -> btrace.model.Ip {
 }
 
 priv fn poll_ready(recv_raw: i32, recv_tcp: i32, timeout_ms: i32) -> (bool, bool) needs { std.os.Libc } fails { ProbeError } {
+    if std.os.target() is .Windows {
+        fail .Io { detail: windows_unsupported() }
+    }
     let batch = std.os.poll_batch(recv_raw, std.os.POLLIN)
     let nfds = if recv_tcp >= 0 {
         batch.items[1] = std.os.PollFd { fd: recv_tcp, events: std.os.POLLIN, revents: 0 }
@@ -320,7 +342,10 @@ priv fn poll_ready(recv_raw: i32, recv_tcp: i32, timeout_ms: i32) -> (bool, bool
 }
 
 priv fn recv_one(recv_raw: i32) -> Option<Reply> needs { std.os.Libc } fails { ProbeError } {
-    let buf: [u8; 512] = [0; 512]
+    if std.os.target() is .Windows {
+        fail .Io { detail: windows_unsupported() }
+    }
+    let buf: [u8; 2048] = [0; 2048]
     let fd = std.os.from_raw(recv_raw)
     let got = try { std.os.recv_from_slice(fd, mut buf)? } catch {
         err => {
@@ -340,6 +365,9 @@ priv fn recv_one(recv_raw: i32) -> Option<Reply> needs { std.os.Libc } fails { P
 }
 
 priv fn live_recv(state: Shared<Mutex<LiveState>>, wait_ns: u64) -> Option<Reply> needs { std.os.Libc, std.sys.Clock } fails { ProbeError } {
+    if std.os.target() is .Windows {
+        fail .Io { detail: windows_unsupported() }
+    }
     let deadline = std.sys.Clock.now() + wait_ns
     loop {
         let now = std.sys.Clock.now()
@@ -422,12 +450,12 @@ priv fn packet_flow_id(proto: btrace.model.Proto, packet: [u8]) -> u64 {
 priv fn find_hop(topo: Topology, ttl: u8, flow_id: u64) -> Option<ScriptHop> {
     for hop in topo.hops {
         if hop.ttl == ttl && !hop.any_flow && hop.flow_id == flow_id {
-            return .Some(hop)
+            return .Some(hop.clone())
         }
     }
     for hop in topo.hops {
         if hop.ttl == ttl && hop.any_flow {
-            return .Some(hop)
+            return .Some(hop.clone())
         }
     }
     .None
@@ -480,10 +508,32 @@ priv fn fake_send(state: Shared<Mutex<FakeState>>, ttl: u8, packet: [u8]) {
     }
 }
 
+priv fn apply_nat(move bytes: Vec<u8>, hop: ScriptHop, src: btrace.model.Ip) -> Vec<u8> {
+    let rewritten = if hop.nat_src {
+        if btrace.model.is_v6(src) {
+            let fake_src = btrace.model.parse_ip("2001:db8:ffff::1") ?? src
+            btrace.nat.rewrite_quoted_src_v6(move bytes, fake_src, hop.addr, src)
+        } else {
+            btrace.nat.rewrite_quoted_src_v4(move bytes, 0xcb007101)
+        }
+    } else {
+        bytes
+    }
+    if hop.nat_sport {
+        if btrace.model.is_v6(src) {
+            btrace.nat.rewrite_quoted_sport_v6(move rewritten, 40000, hop.addr, src)
+        } else {
+            btrace.nat.rewrite_quoted_sport_v4(move rewritten, 40000)
+        }
+    } else {
+        rewritten
+    }
+}
+
 priv fn fake_recv(state: Shared<Mutex<FakeState>>) -> Option<Reply> {
     Shared.with_mutex(state) { mut fake =>
         let flow_id = packet_flow_id(fake.proto, fake.last_packet)
-        let hop = find_hop(fake.topo, fake.last_ttl, flow_id) ?? ScriptHop { ttl: fake.last_ttl, addr: btrace.model.unspecified(), rtt_ns: 0, kind: .Silent, code: 0, drop_mask: 0xffff, flow_id, any_flow: true }
+        let hop = find_hop(fake.topo, fake.last_ttl, flow_id) ?? ScriptHop { ttl: fake.last_ttl, addr: btrace.model.unspecified(), rtt_ns: 0, kind: .Silent, code: 0, drop_mask: 0xffff, flow_id, any_flow: true, mpls: [], nat_src: false, nat_sport: false }
         let seq = if fake.last_seq == 0 { 1 } else { fake.last_seq }
         let bit: u64 = 1 << ((seq - 1) % 16).to_u64()
         if hop.kind is .Silent || (hop.drop_mask & bit) != 0 {
@@ -507,10 +557,13 @@ priv fn fake_recv(state: Shared<Mutex<FakeState>>) -> Option<Reply> {
                 }
             } else if hop.kind is .Unreachable {
                 btrace.icmp.craft_unreach(hop.addr, fake.last_packet, hop.code)
+            } else if hop.mpls.len() > 0 {
+                btrace.icmp.craft_time_exceeded_mpls(hop.addr, fake.last_packet, hop.mpls)
             } else {
                 btrace.icmp.craft_time_exceeded(hop.addr, fake.last_packet)
             }
-            Option<Reply>.Some(Reply { bytes, rtt_ns: hop.rtt_ns, src: hop.addr })
+            let rewritten = apply_nat(bytes, hop, fake.src)
+            Option<Reply>.Some(Reply { bytes: rewritten, rtt_ns: hop.rtt_ns, src: hop.addr })
         }
     }
 }

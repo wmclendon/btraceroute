@@ -11,7 +11,15 @@ test "CLI defaults match the Phase 2 spec" {
     assert !a.mda
     assert !a.json
     assert !a.no_dns
+    assert !a.asn
     assert a.target == "127.0.0.1"
+}
+
+test "CLI --asn is opt-in" {
+    let a = parse(["--asn", "1.1.1.1"])?
+    assert a.asn
+    let b = parse(["1.1.1.1"])?
+    assert !b.asn
 }
 
 test "CLI parses proto, TTL, probes, wait, flows, MDA, DNS, JSON, and color flags" {
