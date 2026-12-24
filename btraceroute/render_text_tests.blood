@@ -1,0 +1,49 @@
+namespace btraceroute.render_text
+
+priv fn sample_trace() -> btrace.model.Trace {
+    let hops: Vec<btrace.model.Hop> = []
+    let p0: Vec<btrace.model.ProbeResult> = []
+    p0.push(btrace.model.ProbeResult { probe_idx: 1, replied: true, addr: 0x0a000001, rtt_ns: 1_200_000, kind: .TimeExceeded, code: 0 })
+    p0.push(btrace.model.ProbeResult { probe_idx: 2, replied: true, addr: 0x0a000001, rtt_ns: 1_400_000, kind: .TimeExceeded, code: 0 })
+    p0.push(btrace.model.ProbeResult { probe_idx: 3, replied: true, addr: 0x0a000001, rtt_ns: 1_300_000, kind: .TimeExceeded, code: 0 })
+    hops.push(btrace.model.Hop { ttl: 1, probes: p0, kind: .TimeExceeded, addr: 0x0a000001 })
+    hops.push(btrace.model.silent_hop(2, 3))
+    let p2: Vec<btrace.model.ProbeResult> = []
+    p2.push(btrace.model.ProbeResult { probe_idx: 7, replied: true, addr: 0x08080808, rtt_ns: 12_000_000, kind: .Destination, code: 3 })
+    p2.push(btrace.model.ProbeResult { probe_idx: 8, replied: true, addr: 0x08080808, rtt_ns: 12_500_000, kind: .Destination, code: 3 })
+    p2.push(btrace.model.ProbeResult { probe_idx: 9, replied: true, addr: 0x08080808, rtt_ns: 11_800_000, kind: .Destination, code: 3 })
+    hops.push(btrace.model.Hop { ttl: 3, probes: p2, kind: .Destination, addr: 0x08080808 })
+    btrace.model.Trace { target: 0x08080808, proto: .Udp, hops, reached: true }
+}
+
+test "plain text rendering includes hops, loss, latency, and destination marker" {
+    provide { btraceroute.rdns.NameSys } {
+        let cache = btraceroute.rdns.Cache.new()
+        let text = render(sample_trace(), "dns.google", mut cache, .Plain)
+        assert text.contains("btraceroute to dns.google (8.8.8.8)")
+        assert text.contains("10.0.0.1")
+        assert text.contains("*")
+        assert text.contains("100.0%")
+        assert text.contains("dest")
+        assert !text.contains("\u{1b}[")
+    }
+}
+
+test "color rendering emits Blood-motif ANSI accents" {
+    provide { btraceroute.rdns.NameSys } {
+        let cache = btraceroute.rdns.Cache.new()
+        let text = render(sample_trace(), "dns.google", mut cache, .Color)
+        assert text.contains("\u{1b}[38;2;255;122;24m")
+        assert text.contains("dest")
+    }
+}
+
+test "privilege error formatting names the platform remedy" {
+    let msg = privilege_message()
+    assert msg.contains("permission denied")
+    if std.os.target() is .MacOs {
+        assert msg.contains("sudo btraceroute")
+    } else {
+        assert msg.contains("CAP_NET_RAW")
+    }
+}

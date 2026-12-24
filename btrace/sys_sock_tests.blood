@@ -1,0 +1,37 @@
+namespace btrace.sys_sock
+
+test "Linux and macOS socket constants stay isolated" {
+    assert SOCK_RAW == 3
+    assert IPPROTO_ICMP == 1
+    assert IPPROTO_RAW == 255
+    assert is_permission(EPERM)
+    assert is_permission(EACCES)
+    assert !is_permission(11)
+    if std.os.target() is .MacOs {
+        assert ip_ttl() == 4
+        assert ip_hdrincl() == 2
+        assert ni_namereqd() == 4
+    } else {
+        assert ip_ttl() == 2
+        assert ip_hdrincl() == 3
+        assert ni_namereqd() == 8
+    }
+}
+
+test "privilege hint names the current platform remedy" {
+    let hint = privilege_hint()
+    if std.os.target() is .MacOs {
+        assert hint.contains("sudo btraceroute")
+    } else {
+        assert hint.contains("CAP_NET_RAW")
+    }
+}
+
+test "Darwin IP_HDRINCL rewrite swaps length and offset to host order" {
+    let flow = btrace.packet.udp_flow(0x7f000001, 0x7f000001, 12345, 33434)
+    let pkt = btrace.packet.udp_probe(flow, 1, 1, 16)
+    let original_len = std.bytes.load_u16_be(pkt.view_of(), 2)
+    btrace.packet.ipv4_to_darwin_hdrincl(mut pkt)
+    let host_len = std.bytes.load_u16_le(pkt.view_of(), 2)
+    assert host_len == original_len
+}

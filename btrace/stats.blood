@@ -1,0 +1,57 @@
+namespace btrace.stats
+
+/// Min/avg/max RTT and loss for one hop.
+@derive(Copy, Show)
+pub struct HopStats {
+    pub sent: u64
+    pub recv: u64
+    pub loss_pct: f64
+    pub min_ns: u64
+    pub avg_ns: u64
+    pub max_ns: u64
+}
+
+/// Compute hop statistics from probe results.
+pub fn hop_stats(hop: btrace.model.Hop) -> HopStats {
+    let sent = hop.probes.len()
+    loop (i: u64 = 0, recv: u64 = 0, min_ns: u64 = 0, max_ns: u64 = 0, sum: u64 = 0) {
+        if i >= hop.probes.len() {
+            let loss = if sent == 0 { 0.0 } else { ((sent - recv).to_f64() * 100.0) / sent.to_f64() }
+            let avg = if recv == 0 { 0 } else { sum / recv }
+            break HopStats { sent, recv, loss_pct: loss, min_ns, avg_ns: avg, max_ns }
+        }
+        let p = hop.probes[i]
+        if p.replied {
+            let next_min = if recv == 0 || p.rtt_ns < min_ns { p.rtt_ns } else { min_ns }
+            let next_max = if p.rtt_ns > max_ns { p.rtt_ns } else { max_ns }
+            continue(i + 1, recv + 1, next_min, next_max, sum + p.rtt_ns)
+        }
+        continue(i + 1, recv, min_ns, max_ns, sum)
+    }
+}
+
+/// Format a nanosecond RTT as milliseconds with three decimals.
+pub fn rtt_ms_text(ns: u64) -> str {
+    let whole = ns / 1_000_000
+    let frac = (ns / 1_000) % 1000
+    let s = ""
+    s.push_u64(whole)
+    s.push(".")
+    if frac < 100 { s.push("0") }
+    if frac < 10 { s.push("0") }
+    s.push_u64(frac)
+    s
+}
+
+/// Format loss percentage with one decimal.
+pub fn loss_text(pct: f64) -> str {
+    let tenths = (pct * 10.0).to_u64()
+    let whole = tenths / 10
+    let frac = tenths % 10
+    let s = ""
+    s.push_u64(whole)
+    s.push(".")
+    s.push_u64(frac)
+    s.push("%")
+    s
+}

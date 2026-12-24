@@ -1,0 +1,97 @@
+namespace btrace.model
+
+/// Probe transport used by a trace.
+@derive(Copy, Eq, Show)
+pub enum Proto {
+    Udp
+    Icmp
+}
+
+/// How a hop answered, if it answered.
+@derive(Copy, Eq, Show)
+pub enum HopKind {
+    Silent
+    TimeExceeded
+    Unreachable
+    Destination
+}
+
+/// One probe outcome.
+@derive(Copy, Eq, Show)
+pub struct ProbeResult {
+    pub probe_idx: u64
+    pub replied: bool
+    pub addr: u32
+    pub rtt_ns: u64
+    pub kind: HopKind
+    pub code: u8
+}
+
+/// Aggregated results for one TTL.
+pub struct Hop {
+    pub ttl: u8
+    pub probes: Vec<ProbeResult>
+    pub kind: HopKind
+    pub addr: u32
+}
+
+/// Full single-flow trace.
+pub struct Trace {
+    pub target: u32
+    pub proto: Proto
+    pub hops: Vec<Hop>
+    pub reached: bool
+}
+
+/// CLI/config validation failure.
+@derive(Copy, Eq, Show)
+pub enum ConfigError {
+    BadProto
+    BadTtl
+    BadProbes
+}
+
+/// Trace configuration for the Phase 1 engine.
+@derive(Copy, Eq, Show)
+pub struct Config {
+    pub proto: Proto
+    pub first_ttl: u8
+    pub max_ttl: u8
+    pub probes: u64
+    pub wait_ns: u64
+    pub src_port: u16
+    pub dst_port: u16
+    pub ident: u16
+    pub payload_len: u64
+}
+
+/// Default Phase 1 configuration.
+pub fn Config.default() -> Config {
+    Config {
+        proto: .Udp,
+        first_ttl: btrace.DEFAULT_FIRST_TTL,
+        max_ttl: btrace.DEFAULT_MAX_TTL,
+        probes: btrace.DEFAULT_PROBES,
+        wait_ns: btrace.DEFAULT_WAIT_MS * 1_000_000,
+        src_port: 33435,
+        dst_port: btrace.DEFAULT_UDP_PORT,
+        ident: 0xb100,
+        payload_len: 16,
+    }
+}
+
+/// Format a host-order IPv4 address as dotted quad.
+pub fn ipv4_text(addr: u32) -> str {
+    std.sys.Ipv4Addr.text(std.sys.Ipv4Addr.from_bits(addr))
+}
+
+/// Empty hop used when every probe timed out.
+pub fn silent_hop(ttl: u8, probes: u64) -> Hop {
+    loop (i: u64 = 0, results: Vec<ProbeResult> = []) {
+        if i >= probes {
+            break Hop { ttl, probes: results, kind: .Silent, addr: 0 }
+        }
+        results.push(ProbeResult { probe_idx: i, replied: false, addr: 0, rtt_ns: 0, kind: .Silent, code: 0 })
+        continue(i + 1, move results)
+    }
+}

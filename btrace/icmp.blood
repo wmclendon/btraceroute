@@ -1,0 +1,204 @@
+namespace btrace.icmp
+
+/// ICMP Time Exceeded.
+pub const TIME_EXCEEDED: u8 = 11
+
+/// ICMP Destination Unreachable.
+pub const DEST_UNREACH: u8 = 3
+
+/// ICMP Echo Reply.
+pub const ECHO_REPLY: u8 = 0
+
+/// ICMP Echo Request.
+pub const ECHO_REQUEST: u8 = 8
+
+/// Why an incoming ICMP datagram could not be parsed.
+@derive(Copy, Eq, Show)
+pub enum IcmpError {
+    TooShort
+    NotIpv4
+    NotIcmp
+    BadQuote
+}
+
+/// Quoted original probe extracted from an ICMP error.
+@derive(Copy, Eq, Show)
+pub struct Quote {
+    pub src: u32
+    pub dst: u32
+    pub proto: u8
+    pub ip_id: u16
+    pub ttl: u8
+    pub sport: u16
+    pub dport: u16
+    pub udp_csum: u16
+    pub icmp_ident: u16
+    pub icmp_seq: u16
+    pub icmp_csum: u16
+}
+
+/// Parsed ICMP message received on the raw ICMP socket (IPv4 header included).
+@derive(Copy, Eq, Show)
+pub struct Incoming {
+    pub src: u32
+    pub dst: u32
+    pub type_: u8
+    pub code: u8
+    pub icmp_ident: u16
+    pub icmp_seq: u16
+    pub quote: Option<Quote>
+}
+
+/// Parse an IPv4+ICMP datagram as delivered by a raw ICMP socket.
+pub fn parse_incoming(bytes: [u8]) -> Incoming fails { IcmpError } {
+    let ip = btrace.packet.decode_ipv4(bytes) catch {
+        _ => fail .NotIpv4,
+    }
+    if ip.proto != btrace.packet.PROTO_ICMP {
+        fail .NotIcmp
+    }
+    let off = btrace.packet.ipv4_header_len(ip)
+    if bytes.len() < off + 8 {
+        fail .TooShort
+    }
+    let type_ = bytes[off]
+    let code = bytes[off + 1]
+    let icmp_ident = std.bytes.load_u16_be(bytes, off + 4)
+    let icmp_seq = std.bytes.load_u16_be(bytes, off + 6)
+    let quote: Option<Quote> = if type_ == TIME_EXCEEDED || type_ == DEST_UNREACH {
+        .Some(parse_quote(bytes, off + 8)?)
+    } else {
+        .None
+    }
+    Incoming {
+        src: ip.src,
+        dst: ip.dst,
+        type_,
+        code,
+        icmp_ident,
+        icmp_seq,
+        quote,
+    }
+}
+
+/// Parse the quoted IPv4 header plus first 8 bytes of the original datagram.
+pub fn parse_quote(bytes: [u8], offset: u64) -> Quote fails { IcmpError } {
+    if bytes.len() < offset + btrace.packet.IPV4_MIN_HDR + 8 {
+        fail .TooShort
+    }
+    let quoted = bytes[offset..]
+    let ip = btrace.packet.decode_ipv4(quoted) catch {
+        _ => fail .BadQuote,
+    }
+    let qoff = btrace.packet.ipv4_header_len(ip)
+    if quoted.len() < qoff + 8 {
+        fail .TooShort
+    }
+    let sport = std.bytes.load_u16_be(quoted, qoff)
+    let dport = std.bytes.load_u16_be(quoted, qoff + 2)
+    let word3 = std.bytes.load_u16_be(quoted, qoff + 4)
+    let word4 = std.bytes.load_u16_be(quoted, qoff + 6)
+    Quote {
+        src: ip.src,
+        dst: ip.dst,
+        proto: ip.proto,
+        ip_id: ip.id,
+        ttl: ip.ttl,
+        sport,
+        dport,
+        udp_csum: word4,
+        icmp_ident: word3,
+        icmp_seq: word4,
+        icmp_csum: dport,
+    }
+}
+
+/// True when `quote` belongs to the UDP probe identified by `flow` and `probe_id`.
+pub fn match_udp(quote: Quote, flow: btrace.packet.UdpFlow, probe_id: u16) -> bool {
+    quote.proto == btrace.packet.PROTO_UDP && quote.src == flow.src && quote.dst == flow.dst && quote.sport == flow.src_port && quote.dport == flow.dst_port && quote.udp_csum == flow.checksum && quote.ip_id == probe_id
+}
+
+/// True when `incoming` is an Echo Reply for this ICMP flow and sequence.
+pub fn match_echo_reply(incoming: Incoming, flow: btrace.packet.IcmpFlow, seq: u16) -> bool {
+    incoming.type_ == ECHO_REPLY && incoming.icmp_ident == flow.ident && incoming.icmp_seq == seq
+}
+
+/// True when `quote` belongs to the ICMP Echo probe identified by `flow` and `seq`.
+pub fn match_icmp_quote(quote: Quote, flow: btrace.packet.IcmpFlow, seq: u16) -> bool {
+    quote.proto == btrace.packet.PROTO_ICMP && quote.src == flow.src && quote.dst == flow.dst && quote.icmp_ident == flow.ident && quote.icmp_seq == seq && quote.icmp_csum == flow.checksum
+}
+
+/// Build a synthetic IPv4+ICMP Time Exceeded quoting `probe` for Fake traces and tests.
+pub fn craft_time_exceeded(from: u32, probe: [u8]) -> Vec<u8> {
+    craft_error(from, probe, TIME_EXCEEDED, 0)
+}
+
+/// Build a synthetic Destination Unreachable quoting `probe`.
+pub fn craft_unreach(from: u32, probe: [u8], code: u8) -> Vec<u8> {
+    craft_error(from, probe, DEST_UNREACH, code)
+}
+
+/// Build a synthetic Echo Reply for an ICMP probe.
+pub fn craft_echo_reply(flow: btrace.packet.IcmpFlow, seq: u16) -> Vec<u8> {
+    let probe = btrace.packet.icmp_probe(flow, 64, seq, 16)
+    let echo = btrace.packet.decode_icmp_echo(probe, btrace.packet.IPV4_MIN_HDR) ?? btrace.packet.IcmpEcho { type_: 8, code: 0, checksum: 0, ident: flow.ident, seq }
+    let payload_len: u64 = 16
+    let icmp_len = 8 + payload_len
+    let total = 20 + icmp_len
+    let pkt = std.bytes.Bytes.with_capacity(total)
+    let ip = btrace.packet.Ipv4 {
+        version: 4,
+        ihl: 5,
+        tos: 0,
+        total_len: total.to_u16(),
+        id: seq,
+        flags_frag: 0x4000,
+        ttl: 64,
+        proto: btrace.packet.PROTO_ICMP,
+        checksum: 0,
+        src: flow.dst,
+        dst: flow.src,
+    }
+    pkt.push_bytes(btrace.packet.encode_ipv4(ip))
+    pkt.push_byte(ECHO_REPLY)
+    pkt.push_byte(0)
+    pkt.push_u16_be(0)
+    pkt.push_u16_be(flow.ident)
+    pkt.push_u16_be(seq)
+    let payload = probe.view_of()[28..]
+    pkt.push_bytes(payload)
+    let csum = btrace.packet.checksum(pkt.view_of()[20..])
+    pkt.put_u16_be(22, csum)
+    let _ = echo
+    std.bytes.Bytes.into_vec(move pkt)
+}
+
+priv fn craft_error(from: u32, probe: [u8], type_: u8, code: u8) -> Vec<u8> {
+    let quote_len = if probe.len() < 28 { probe.len() } else { 28 }
+    let icmp_len = 8 + quote_len
+    let total = 20 + icmp_len
+    let dst = if probe.len() >= 16 { std.bytes.load_u32_be(probe, 12) } else { 0 }
+    let pkt = std.bytes.Bytes.with_capacity(total)
+    let ip = btrace.packet.Ipv4 {
+        version: 4,
+        ihl: 5,
+        tos: 0xc0,
+        total_len: total.to_u16(),
+        id: 1,
+        flags_frag: 0,
+        ttl: 64,
+        proto: btrace.packet.PROTO_ICMP,
+        checksum: 0,
+        src: from,
+        dst,
+    }
+    pkt.push_bytes(btrace.packet.encode_ipv4(ip))
+    pkt.push_byte(type_)
+    pkt.push_byte(code)
+    pkt.push_u16_be(0)
+    pkt.push_u32_be(0)
+    pkt.push_bytes(probe[0..quote_len])
+    let csum = btrace.packet.checksum(pkt.view_of()[20..])
+    pkt.put_u16_be(22, csum)
+    std.bytes.Bytes.into_vec(move pkt)
+}

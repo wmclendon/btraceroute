@@ -1,0 +1,58 @@
+namespace btraceroute.cli
+
+/// Parsed `btraceroute` command line.
+@derive(cli.Command)
+@cli.Command(name: "btraceroute", about: "Paris traceroute in Blood: UDP and ICMP Echo, reverse DNS, text output", version: "0.1.0-alpha.1")
+pub struct Args {
+    @cli.Command(long: "proto", default: "udp", help: "Probe protocol: udp or icmp")
+    pub proto: str
+    @cli.Command(long: "first-ttl", default: "1", help: "First TTL to probe")
+    pub first_ttl: u8
+    @cli.Command(long: "max-ttl", default: "30", help: "Maximum TTL to probe")
+    pub max_ttl: u8
+    @cli.Command(long: "probes", default: "3", help: "Probes per hop")
+    pub probes: u64
+    @cli.Command(long: "wait", default: "1000", help: "Per-probe wait in milliseconds")
+    pub wait_ms: u64
+    @cli.Command(short: "n", long: "no-dns", help: "Skip reverse DNS lookups")
+    pub no_dns: bool
+    @cli.Command(long: "text", help: "Write the per-hop text table")
+    pub text: bool
+    @cli.Command(long: "plain", help: "Write unstyled text output")
+    pub plain: bool
+    @cli.Command(long: "no-color", help: "Disable ANSI color")
+    pub no_color: bool
+    @cli.Command(long: "color", help: "Force ANSI color")
+    pub color: bool
+    @cli.Command(positional: true, help: "Destination host or IPv4 address")
+    pub target: str
+}
+
+/// Parse argv using Blood's versioned CLI helper.
+pub fn parse(args: Vec<str>) -> Args fails { cli.Usage } {
+    cli.parse_versioned<Args>("btraceroute", "0.1.0-alpha.1", args)?
+}
+
+/// Convert CLI args into an engine config.
+pub fn to_config(args: Args) -> btrace.model.Config fails { btrace.model.ConfigError } {
+    if args.proto != "udp" && args.proto != "icmp" {
+        fail .BadProto
+    }
+    if args.first_ttl == 0 || args.max_ttl < args.first_ttl {
+        fail .BadTtl
+    }
+    if args.probes == 0 {
+        fail .BadProbes
+    }
+    btrace.model.Config {
+        proto: if args.proto == "icmp" { .Icmp } else { .Udp },
+        first_ttl: args.first_ttl,
+        max_ttl: args.max_ttl,
+        probes: args.probes,
+        wait_ns: args.wait_ms * 1_000_000,
+        src_port: 33435,
+        dst_port: btrace.DEFAULT_UDP_PORT,
+        ident: 0xb100,
+        payload_len: 16,
+    }
+}

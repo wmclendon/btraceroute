@@ -1,0 +1,87 @@
+namespace btraceroute
+
+/// Program entry: parse argv, resolve the target, run one Paris trace, print text.
+pub fn main() -> u8 needs { std.sys.Host, std.os.Libc } {
+    provide { std.os.Libc, btraceroute.rdns.NameSys } {
+        try {
+            run()?
+        } catch {
+            cli.Usage { message, usage: _, code, kind: _ } => {
+                if code == 0 {
+                    std.sys.Stdio.write_out(message) ?? ()
+                    0
+                } else {
+                    std.sys.Stdio.eprintln(message)
+                    1
+                }
+            },
+            btrace.model.ConfigError.BadProto | btrace.model.ConfigError.BadTtl | btrace.model.ConfigError.BadProbes => {
+                std.sys.Stdio.eprintln("btraceroute: invalid --proto, TTL, or --probes")
+                1
+            },
+            btrace.engine.EngineError.PermissionDenied => {
+                std.sys.Stdio.eprintln(btraceroute.render_text.privilege_message())
+                3
+            },
+            btrace.engine.EngineError.Io { detail } => {
+                std.sys.Stdio.eprintln("btraceroute: $detail")
+                1
+            },
+            btrace.probe_io.ProbeError.PermissionDenied => {
+                std.sys.Stdio.eprintln(btraceroute.render_text.privilege_message())
+                3
+            },
+            btrace.probe_io.ProbeError.Io { detail } => {
+                std.sys.Stdio.eprintln("btraceroute: $detail")
+                1
+            },
+            std.sys.DnsError.InvalidHost { host: _ } | std.sys.DnsError.NotFound { host: _ } | std.sys.DnsError.TemporaryFailure { host: _ } | std.sys.DnsError.ServerFailure { host: _ } | std.sys.DnsError.OutOfMemory { host: _ } | std.sys.DnsError.Platform { host: _, code: _ } => {
+                std.sys.Stdio.eprintln("btraceroute: cannot resolve target")
+                1
+            },
+            std.sys.IoError { path, kind: _ } => {
+                std.sys.Stdio.eprintln("btraceroute: I/O error on $path")
+                1
+            },
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("btraceroute: malformed address")
+                1
+            },
+        }
+    }
+}
+
+fn run() -> u8 needs { std.sys.Host, std.os.Libc, btraceroute.rdns.NameSys } fails { cli.Usage, btrace.model.ConfigError, btrace.engine.EngineError, btrace.probe_io.ProbeError, std.sys.DnsError, std.sys.IoError, std.Malformed } {
+    let args = btraceroute.cli.parse(std.os.args())?
+    let dest = resolve_target(args.target)?
+    let cfg = btraceroute.cli.to_config(args)?
+    let state = btrace.probe_io.open_live_shared(dest, cfg.proto)?
+    let trace = provide { btrace.probe_io.ProbeIo.Live(dest, move state) } {
+        btrace.engine.trace(dest, cfg)?
+    }
+    let cache = btraceroute.rdns.Cache.new()
+    let color = btraceroute.style.color_enabled(args)
+    let view = if args.no_dns {
+        if color { btraceroute.render_text.View.Color } else { btraceroute.render_text.View.Plain }
+    } else if color {
+        btraceroute.render_text.View.ColorDns
+    } else {
+        btraceroute.render_text.View.PlainDns
+    }
+    let text = btraceroute.render_text.render(trace, args.target, mut cache, view)
+    std.sys.Stdio.write_out(text)?
+    0
+}
+
+fn resolve_target(host: str) -> u32 needs { std.sys.Dns } fails { std.sys.DnsError, std.Malformed } {
+    let parsed = try { std.sys.Ipv4Addr.parse(host)? } catch {
+        std.Malformed { .. } => {
+            let found = std.sys.Dns.resolve(host)?
+            if found.len() == 0 {
+                fail std.sys.DnsError.NotFound(host.clone())
+            }
+            std.sys.Ipv4Addr.parse(found[0])?
+        },
+    }
+    std.sys.Ipv4Addr.bits(parsed)
+}

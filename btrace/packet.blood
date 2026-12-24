@@ -1,0 +1,408 @@
+namespace btrace.packet
+
+/// Why an IPv4, UDP, or ICMP buffer could not be decoded.
+@derive(Copy, Eq, Show)
+pub enum PacketError {
+    TooShort
+    BadVersion
+    BadHeader
+}
+
+/// IPv4 protocol number for ICMP.
+pub const PROTO_ICMP: u8 = 1
+
+/// IPv4 protocol number for UDP.
+pub const PROTO_UDP: u8 = 17
+
+/// Minimum IPv4 header length in bytes.
+pub const IPV4_MIN_HDR: u64 = 20
+
+/// UDP header length in bytes.
+pub const UDP_HDR: u64 = 8
+
+/// ICMP Echo header length in bytes (type, code, checksum, id, seq).
+pub const ICMP_HDR: u64 = 8
+
+/// Decoded IPv4 header. Addresses are host-order `u32` with the first octet in the high byte.
+@derive(Copy, Eq, Show)
+pub struct Ipv4 {
+    pub version: u8
+    pub ihl: u8
+    pub tos: u8
+    pub total_len: u16
+    pub id: u16
+    pub flags_frag: u16
+    pub ttl: u8
+    pub proto: u8
+    pub checksum: u16
+    pub src: u32
+    pub dst: u32
+}
+
+/// Decoded UDP header.
+@derive(Copy, Eq, Show)
+pub struct Udp {
+    pub src_port: u16
+    pub dst_port: u16
+    pub len: u16
+    pub checksum: u16
+}
+
+/// Decoded ICMP Echo header.
+@derive(Copy, Eq, Show)
+pub struct IcmpEcho {
+    pub type_: u8
+    pub code: u8
+    pub checksum: u16
+    pub ident: u16
+    pub seq: u16
+}
+
+/// One Paris UDP flow: the 5-tuple and the UDP checksum stay constant.
+@derive(Copy, Eq, Show)
+pub struct UdpFlow {
+    pub src: u32
+    pub dst: u32
+    pub src_port: u16
+    pub dst_port: u16
+    pub checksum: u16
+}
+
+/// One Paris ICMP Echo flow: addresses, type/code, identifier, and checksum stay constant.
+@derive(Copy, Eq, Show)
+pub struct IcmpFlow {
+    pub src: u32
+    pub dst: u32
+    pub ident: u16
+    pub checksum: u16
+}
+
+/// RFC 1071 one's-complement checksum of `bytes`.
+pub fn checksum(bytes: [u8]) -> u16 {
+    ones_complement(sum_words(bytes))
+}
+
+/// Sum of 16-bit big-endian words, with a trailing odd byte padded by zero.
+pub fn sum_words(bytes: [u8]) -> u32 {
+    loop (i: u64 = 0, sum: u32 = 0) {
+        if i + 1 < bytes.len() {
+            let word: u32 = (bytes[i].to_u32() << 8) | bytes[i + 1].to_u32()
+            continue(i + 2, sum + word)
+        }
+        if i < bytes.len() {
+            continue(i + 1, sum + (bytes[i].to_u32() << 8))
+        }
+        break sum
+    }
+}
+
+/// Fold carries and take the one's complement.
+pub fn ones_complement(sum: u32) -> u16 {
+    let folded = fold(sum)
+    (~folded).to_u16()
+}
+
+priv fn fold(sum: u32) -> u32 {
+    loop (s: u32 = sum) {
+        if s <= 0xffff {
+            break s
+        }
+        continue((s & 0xffff) + (s >> 16))
+    }
+}
+
+/// Encode a 20-byte IPv4 header in network byte order, including the checksum.
+pub fn encode_ipv4(hdr: Ipv4) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(IPV4_MIN_HDR)
+    let vihl: u8 = ((hdr.version & 0x0f) << 4) | (hdr.ihl & 0x0f)
+    out.push_byte(vihl)
+    out.push_byte(hdr.tos)
+    out.push_u16_be(hdr.total_len)
+    out.push_u16_be(hdr.id)
+    out.push_u16_be(hdr.flags_frag)
+    out.push_byte(hdr.ttl)
+    out.push_byte(hdr.proto)
+    out.push_u16_be(0)
+    out.push_u32_be(hdr.src)
+    out.push_u32_be(hdr.dst)
+    let csum = checksum(out.view_of())
+    out.put_u16_be(10, csum)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decode an IPv4 header from the front of `bytes`.
+pub fn decode_ipv4(bytes: [u8]) -> Ipv4 fails { PacketError } {
+    if bytes.len() < IPV4_MIN_HDR {
+        fail .TooShort
+    }
+    let vihl = bytes[0]
+    let version = vihl >> 4
+    let ihl = vihl & 0x0f
+    if version != 4 {
+        fail .BadVersion
+    }
+    if ihl < 5 {
+        fail .BadHeader
+    }
+    let hdr_len = ihl.to_u64() * 4
+    if bytes.len() < hdr_len {
+        fail .TooShort
+    }
+    Ipv4 {
+        version,
+        ihl,
+        tos: bytes[1],
+        total_len: std.bytes.load_u16_be(bytes, 2),
+        id: std.bytes.load_u16_be(bytes, 4),
+        flags_frag: std.bytes.load_u16_be(bytes, 6),
+        ttl: bytes[8],
+        proto: bytes[9],
+        checksum: std.bytes.load_u16_be(bytes, 10),
+        src: std.bytes.load_u32_be(bytes, 12),
+        dst: std.bytes.load_u32_be(bytes, 16),
+    }
+}
+
+/// Header length in bytes of a decoded IPv4 header.
+pub fn ipv4_header_len(hdr: Ipv4) -> u64 {
+    hdr.ihl.to_u64() * 4
+}
+
+/// Decode a UDP header at `offset`.
+pub fn decode_udp(bytes: [u8], offset: u64) -> Udp fails { PacketError } {
+    if bytes.len() < offset + UDP_HDR {
+        fail .TooShort
+    }
+    Udp {
+        src_port: std.bytes.load_u16_be(bytes, offset),
+        dst_port: std.bytes.load_u16_be(bytes, offset + 2),
+        len: std.bytes.load_u16_be(bytes, offset + 4),
+        checksum: std.bytes.load_u16_be(bytes, offset + 6),
+    }
+}
+
+/// Decode an ICMP Echo header at `offset`.
+pub fn decode_icmp_echo(bytes: [u8], offset: u64) -> IcmpEcho fails { PacketError } {
+    if bytes.len() < offset + ICMP_HDR {
+        fail .TooShort
+    }
+    IcmpEcho {
+        type_: bytes[offset],
+        code: bytes[offset + 1],
+        checksum: std.bytes.load_u16_be(bytes, offset + 2),
+        ident: std.bytes.load_u16_be(bytes, offset + 4),
+        seq: std.bytes.load_u16_be(bytes, offset + 6),
+    }
+}
+
+/// UDP checksum over the IPv4 pseudo-header plus the UDP datagram.
+pub fn udp_checksum(src: u32, dst: u32, udp: [u8]) -> u16 {
+    let pseudo = std.bytes.Bytes.with_capacity(12 + udp.len())
+    pseudo.push_u32_be(src)
+    pseudo.push_u32_be(dst)
+    pseudo.push_byte(0)
+    pseudo.push_byte(PROTO_UDP)
+    pseudo.push_u16_be(udp.len().to_u16())
+    pseudo.push_bytes(udp)
+    let csum = checksum(pseudo.view_of())
+    if csum == 0 { 0xffff } else { csum }
+}
+
+/// Choose a non-zero Paris UDP checksum from a canonical probe.
+pub fn udp_flow(src: u32, dst: u32, src_port: u16, dst_port: u16) -> UdpFlow {
+    let probe = udp_probe_raw(src, dst, src_port, dst_port, 1, 1, 0, 16)
+    let hdr_len = IPV4_MIN_HDR
+    let udp = probe.view_of()[hdr_len..]
+    let csum = udp_checksum(src, dst, udp)
+    UdpFlow { src, dst, src_port, dst_port, checksum: csum }
+}
+
+/// Choose a non-zero Paris ICMP checksum from a canonical Echo probe.
+pub fn icmp_flow(src: u32, dst: u32, ident: u16) -> IcmpFlow {
+    let probe = icmp_probe_raw(src, dst, ident, 1, 0, 16)
+    let icmp = probe.view_of()[IPV4_MIN_HDR..]
+    let csum = checksum(icmp)
+    let stored = if csum == 0 { 0xffff } else { csum }
+    IcmpFlow { src, dst, ident, checksum: stored }
+}
+
+/// Build a Paris UDP probe: constant 5-tuple and UDP checksum, varying IP ID and payload.
+pub fn udp_probe(flow: UdpFlow, ttl: u8, probe_id: u16, payload_len: u64) -> Vec<u8> {
+    let mut_len = if payload_len < 4 { 4 } else { payload_len }
+    udp_probe_raw(flow.src, flow.dst, flow.src_port, flow.dst_port, ttl, probe_id, flow.checksum, mut_len)
+}
+
+/// Build a Paris ICMP Echo probe: constant checksum, varying sequence / probe ID.
+pub fn icmp_probe(flow: IcmpFlow, ttl: u8, seq: u16, payload_len: u64) -> Vec<u8> {
+    let mut_len = if payload_len < 4 { 4 } else { payload_len }
+    let pkt = icmp_probe_raw(flow.src, flow.dst, flow.ident, ttl, seq, mut_len)
+    let buf = std.bytes.Bytes.from_vec(move pkt)
+    force_icmp_checksum(mut buf, flow.checksum)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn udp_probe_raw(src: u32, dst: u32, src_port: u16, dst_port: u16, ttl: u8, probe_id: u16, want_csum: u16, payload_len: u64) -> Vec<u8> {
+    let udp_len = UDP_HDR + payload_len
+    let total = IPV4_MIN_HDR + udp_len
+    let pkt = std.bytes.Bytes.with_capacity(total)
+    let ip = Ipv4 {
+        version: 4,
+        ihl: 5,
+        tos: 0,
+        total_len: total.to_u16(),
+        id: probe_id,
+        flags_frag: 0x4000,
+        ttl,
+        proto: PROTO_UDP,
+        checksum: 0,
+        src,
+        dst,
+    }
+    let ip_bytes = encode_ipv4(ip)
+    pkt.push_bytes(ip_bytes)
+    pkt.push_u16_be(src_port)
+    pkt.push_u16_be(dst_port)
+    pkt.push_u16_be(udp_len.to_u16())
+    pkt.push_u16_be(0)
+    pkt.push_u16_be(probe_id)
+    pkt.push_u16_be(0)
+    loop (i: u64 = 4) {
+        if i >= payload_len { break }
+        pkt.push_byte(0x70)
+        continue(i + 1)
+    }
+    if want_csum != 0 {
+        force_udp_checksum(mut pkt, want_csum)
+    } else {
+        let udp_off = IPV4_MIN_HDR
+        let csum = udp_checksum(src, dst, pkt.view_of()[udp_off..])
+        pkt.put_u16_be(udp_off + 6, csum)
+    }
+    std.bytes.Bytes.into_vec(move pkt)
+}
+
+priv fn icmp_probe_raw(src: u32, dst: u32, ident: u16, ttl: u8, seq: u16, payload_len: u64) -> Vec<u8> {
+    let icmp_len = ICMP_HDR + payload_len
+    let total = IPV4_MIN_HDR + icmp_len
+    let pkt = std.bytes.Bytes.with_capacity(total)
+    let ip = Ipv4 {
+        version: 4,
+        ihl: 5,
+        tos: 0,
+        total_len: total.to_u16(),
+        id: seq,
+        flags_frag: 0x4000,
+        ttl,
+        proto: PROTO_ICMP,
+        checksum: 0,
+        src,
+        dst,
+    }
+    pkt.push_bytes(encode_ipv4(ip))
+    pkt.push_byte(8)
+    pkt.push_byte(0)
+    pkt.push_u16_be(0)
+    pkt.push_u16_be(ident)
+    pkt.push_u16_be(seq)
+    pkt.push_u16_be(seq)
+    pkt.push_u16_be(0)
+    loop (i: u64 = 4) {
+        if i >= payload_len { break }
+        pkt.push_byte(0x62)
+        continue(i + 1)
+    }
+    let icmp_off = IPV4_MIN_HDR
+    let computed = checksum(pkt.view_of()[icmp_off..])
+    pkt.put_u16_be(icmp_off + 2, computed)
+    std.bytes.Bytes.into_vec(move pkt)
+}
+
+/// Rewrite the last two UDP payload bytes so the datagram checksum equals `want`.
+pub fn force_udp_checksum(mut pkt: std.bytes.Bytes, want: u16) {
+    let udp_off = IPV4_MIN_HDR
+    if pkt.len() < udp_off + UDP_HDR + 2 {
+        return
+    }
+    pkt.put_u16_be(udp_off + 6, 0)
+    let comp_at = pkt.len() - 2
+    pkt.put_u16_be(comp_at, 0)
+    let src = std.bytes.load_u32_be(pkt.view_of(), 12)
+    let dst = std.bytes.load_u32_be(pkt.view_of(), 16)
+    let got = udp_checksum(src, dst, pkt.view_of()[udp_off..])
+    let adjust = checksum_delta(got, want)
+    let current = std.bytes.load_u16_be(pkt.view_of(), comp_at)
+    pkt.put_u16_be(comp_at, add_ones(current, adjust))
+    pkt.put_u16_be(udp_off + 6, want)
+}
+
+/// Rewrite the last two ICMP payload bytes so the ICMP checksum equals `want`.
+pub fn force_icmp_checksum(mut pkt: std.bytes.Bytes, want: u16) {
+    let icmp_off = IPV4_MIN_HDR
+    if pkt.len() < icmp_off + ICMP_HDR + 2 {
+        return
+    }
+    pkt.put_u16_be(icmp_off + 2, 0)
+    let comp_at = pkt.len() - 2
+    pkt.put_u16_be(comp_at, 0)
+    let got = checksum(pkt.view_of()[icmp_off..])
+    let stored = if got == 0 { 0xffff } else { got }
+    let adjust = checksum_delta(stored, want)
+    let current = std.bytes.load_u16_be(pkt.view_of(), comp_at)
+    pkt.put_u16_be(comp_at, add_ones(current, adjust))
+    pkt.put_u16_be(icmp_off + 2, want)
+}
+
+priv fn checksum_delta(got: u16, want: u16) -> u16 {
+    // Increasing a payload word by D decreases the stored checksum by D (one's complement).
+    sub_ones(got, want)
+}
+
+priv fn add_ones(a: u16, b: u16) -> u16 {
+    let s = a.to_u32() + b.to_u32()
+    fold(s).to_u16()
+}
+
+priv fn sub_ones(a: u16, b: u16) -> u16 {
+    add_ones(a, ~b)
+}
+
+/// Convert a network-order IPv4 header to Darwin `IP_HDRINCL` host order for `ip_len`/`ip_off`.
+pub fn ipv4_to_darwin_hdrincl(mut pkt: Vec<u8>) {
+    if pkt.len() < IPV4_MIN_HDR {
+        return
+    }
+    let total = std.bytes.load_u16_be(pkt.view_of(), 2)
+    let frag = std.bytes.load_u16_be(pkt.view_of(), 6)
+    std.bytes.store_u16_le_slice(mut pkt, 2, total)
+    std.bytes.store_u16_le_slice(mut pkt, 6, frag)
+}
+
+/// True when two UDP probes share the Paris flow invariants.
+pub fn udp_flow_invariant(a: [u8], b: [u8]) -> bool {
+    if a.len() < IPV4_MIN_HDR + UDP_HDR || b.len() < IPV4_MIN_HDR + UDP_HDR {
+        return false
+    }
+    let ah = decode_ipv4(a) ?? Ipv4 { version: 0, ihl: 0, tos: 0, total_len: 0, id: 0, flags_frag: 0, ttl: 0, proto: 0, checksum: 0, src: 0, dst: 0 }
+    let bh = decode_ipv4(b) ?? Ipv4 { version: 0, ihl: 0, tos: 0, total_len: 0, id: 0, flags_frag: 0, ttl: 0, proto: 0, checksum: 0, src: 0, dst: 0 }
+    if ah.version != 4 || bh.version != 4 {
+        return false
+    }
+    let au = decode_udp(a, IPV4_MIN_HDR) ?? Udp { src_port: 0, dst_port: 0, len: 0, checksum: 1 }
+    let bu = decode_udp(b, IPV4_MIN_HDR) ?? Udp { src_port: 1, dst_port: 1, len: 1, checksum: 2 }
+    ah.src == bh.src && ah.dst == bh.dst && ah.proto == bh.proto && au.src_port == bu.src_port && au.dst_port == bu.dst_port && au.checksum == bu.checksum
+}
+
+/// True when two ICMP probes share the Paris flow invariants.
+pub fn icmp_flow_invariant(a: [u8], b: [u8]) -> bool {
+    if a.len() < IPV4_MIN_HDR + ICMP_HDR || b.len() < IPV4_MIN_HDR + ICMP_HDR {
+        return false
+    }
+    let ah = decode_ipv4(a) ?? Ipv4 { version: 0, ihl: 0, tos: 0, total_len: 0, id: 0, flags_frag: 0, ttl: 0, proto: 0, checksum: 0, src: 0, dst: 0 }
+    let bh = decode_ipv4(b) ?? Ipv4 { version: 0, ihl: 0, tos: 0, total_len: 0, id: 0, flags_frag: 0, ttl: 0, proto: 0, checksum: 0, src: 0, dst: 0 }
+    if ah.version != 4 || bh.version != 4 {
+        return false
+    }
+    let ai = decode_icmp_echo(a, IPV4_MIN_HDR) ?? IcmpEcho { type_: 0, code: 1, checksum: 1, ident: 0, seq: 0 }
+    let bi = decode_icmp_echo(b, IPV4_MIN_HDR) ?? IcmpEcho { type_: 1, code: 0, checksum: 2, ident: 1, seq: 1 }
+    ah.src == bh.src && ah.dst == bh.dst && ah.proto == bh.proto && ai.type_ == bi.type_ && ai.code == bi.code && ai.checksum == bi.checksum && ai.ident == bi.ident
+}

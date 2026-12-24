@@ -1,0 +1,32 @@
+namespace btraceroute.style
+
+/// Blood-motif ANSI palette.
+pub const CRIMSON: str = "\u{1b}[38;2;196;30;58m"
+pub const SCARLET: str = "\u{1b}[38;2;255;36;0m"
+pub const EMBER: str = "\u{1b}[38;2;255;122;24m"
+pub const BONE: str = "\u{1b}[38;2;232;220;200m"
+pub const ASH: str = "\u{1b}[38;2;138;132;124m"
+pub const RESET: str = "\u{1b}[0m"
+
+/// Wrap `text` in `code` when color is enabled.
+pub fn paint(enabled: bool, code: str, text: str) -> str {
+    if !enabled {
+        return text.clone()
+    }
+    let s = ""
+    s.push(code)
+    s.push(text)
+    s.push(RESET)
+    s
+}
+
+/// Decide whether ANSI color should be emitted.
+pub fn color_enabled(args: btraceroute.cli.Args) -> bool needs { std.sys.Env, std.sys.Stdio, std.os.Libc } {
+    if args.plain || args.no_color {
+        return false
+    }
+    if args.color {
+        return std.sys.ColorMode.Always.is_enabled(1)
+    }
+    std.sys.ColorMode.Auto.is_enabled(1)
+}

@@ -1,0 +1,19 @@
+namespace btrace
+
+/// Library version. Matches the `0.1.0-alpha.1` CLI release.
+pub const VERSION: str = "0.1.0-alpha.1"
+
+/// Default first TTL.
+pub const DEFAULT_FIRST_TTL: u8 = 1
+
+/// Default maximum TTL.
+pub const DEFAULT_MAX_TTL: u8 = 30
+
+/// Default probe count per hop.
+pub const DEFAULT_PROBES: u64 = 3
+
+/// Default per-probe wait in milliseconds.
+pub const DEFAULT_WAIT_MS: u64 = 1000
+
+/// Default UDP destination port for Paris probes.
+pub const DEFAULT_UDP_PORT: u16 = 33434
