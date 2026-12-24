@@ -2,10 +2,10 @@ namespace btrace.stats
 
 test "hop stats compute min avg max and loss" {
     let probes: Vec<btrace.model.ProbeResult> = []
-    probes.push(btrace.model.ProbeResult { probe_idx: 0, replied: true, addr: 1, rtt_ns: 2_000_000, kind: .TimeExceeded, code: 0 })
-    probes.push(btrace.model.ProbeResult { probe_idx: 1, replied: false, addr: 0, rtt_ns: 0, kind: .Silent, code: 0 })
-    probes.push(btrace.model.ProbeResult { probe_idx: 2, replied: true, addr: 1, rtt_ns: 4_000_000, kind: .TimeExceeded, code: 0 })
-    let hop = btrace.model.Hop { ttl: 1, probes, kind: .TimeExceeded, addr: 1 }
+    probes.push(btrace.model.ProbeResult { probe_idx: 0, replied: true, addr: btrace.model.ipv4(1), rtt_ns: 2_000_000, kind: .TimeExceeded, code: 0 })
+    probes.push(btrace.model.ProbeResult { probe_idx: 1, replied: false, addr: btrace.model.unspecified(), rtt_ns: 0, kind: .Silent, code: 0 })
+    probes.push(btrace.model.ProbeResult { probe_idx: 2, replied: true, addr: btrace.model.ipv4(1), rtt_ns: 4_000_000, kind: .TimeExceeded, code: 0 })
+    let hop = btrace.model.Hop { ttl: 1, probes, kind: .TimeExceeded, addr: btrace.model.ipv4(1) }
     let s = hop_stats(hop)
     assert s.sent == 3
     assert s.recv == 2

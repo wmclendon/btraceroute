@@ -1,6 +1,6 @@
 namespace btrace.packet
 
-/// Why an IPv4, UDP, or ICMP buffer could not be decoded.
+/// Why an IPv4, IPv6, UDP, or ICMP buffer could not be decoded.
 @derive(Copy, Eq, Show)
 pub enum PacketError {
     TooShort
@@ -14,8 +14,14 @@ pub const PROTO_ICMP: u8 = 1
 /// IPv4 protocol number for UDP.
 pub const PROTO_UDP: u8 = 17
 
+/// IPv6 next-header for ICMPv6.
+pub const PROTO_ICMPV6: u8 = 58
+
 /// Minimum IPv4 header length in bytes.
 pub const IPV4_MIN_HDR: u64 = 20
+
+/// Fixed IPv6 header length in bytes.
+pub const IPV6_HDR: u64 = 40
 
 /// UDP header length in bytes.
 pub const UDP_HDR: u64 = 8
@@ -37,6 +43,19 @@ pub struct Ipv4 {
     pub checksum: u16
     pub src: u32
     pub dst: u32
+}
+
+/// Decoded IPv6 header.
+@derive(Copy, Eq, Show)
+pub struct Ipv6 {
+    pub version: u8
+    pub traffic: u8
+    pub flow: u32
+    pub payload_len: u16
+    pub next_header: u8
+    pub hop_limit: u8
+    pub src: btrace.model.Ip
+    pub dst: btrace.model.Ip
 }
 
 /// Decoded UDP header.
@@ -61,8 +80,8 @@ pub struct IcmpEcho {
 /// One Paris UDP flow: the 5-tuple and the UDP checksum stay constant.
 @derive(Copy, Eq, Show)
 pub struct UdpFlow {
-    pub src: u32
-    pub dst: u32
+    pub src: btrace.model.Ip
+    pub dst: btrace.model.Ip
     pub src_port: u16
     pub dst_port: u16
     pub checksum: u16
@@ -71,8 +90,8 @@ pub struct UdpFlow {
 /// One Paris ICMP Echo flow: addresses, type/code, identifier, and checksum stay constant.
 @derive(Copy, Eq, Show)
 pub struct IcmpFlow {
-    pub src: u32
-    pub dst: u32
+    pub src: btrace.model.Ip
+    pub dst: btrace.model.Ip
     pub ident: u16
     pub checksum: u16
 }
@@ -168,6 +187,78 @@ pub fn ipv4_header_len(hdr: Ipv4) -> u64 {
     hdr.ihl.to_u64() * 4
 }
 
+/// Encode a 40-byte IPv6 header in network byte order.
+pub fn encode_ipv6(hdr: Ipv6) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(IPV6_HDR)
+    let ver_tc: u8 = ((hdr.version & 0x0f) << 4) | ((hdr.traffic >> 4) & 0x0f)
+    let tc_flow: u8 = ((hdr.traffic & 0x0f) << 4) | ((hdr.flow >> 16) & 0x0f).to_u8()
+    out.push_byte(ver_tc)
+    out.push_byte(tc_flow)
+    out.push_u16_be((hdr.flow & 0xffff).to_u16())
+    out.push_u16_be(hdr.payload_len)
+    out.push_byte(hdr.next_header)
+    out.push_byte(hdr.hop_limit)
+    out.push_bytes(btrace.model.ipv6_bytes(hdr.src))
+    out.push_bytes(btrace.model.ipv6_bytes(hdr.dst))
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decode an IPv6 header from the front of `bytes`.
+pub fn decode_ipv6(bytes: [u8]) -> Ipv6 fails { PacketError } {
+    if bytes.len() < IPV6_HDR {
+        fail .TooShort
+    }
+    let version = bytes[0] >> 4
+    if version != 6 {
+        fail .BadVersion
+    }
+    let traffic = ((bytes[0] & 0x0f) << 4) | (bytes[1] >> 4)
+    let flow = ((bytes[1] & 0x0f).to_u32() << 16) | std.bytes.load_u16_be(bytes, 2).to_u32()
+    let src_oct: [u8; 16] = [
+        bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+        bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22], bytes[23],
+    ]
+    let dst_oct: [u8; 16] = [
+        bytes[24], bytes[25], bytes[26], bytes[27], bytes[28], bytes[29], bytes[30], bytes[31],
+        bytes[32], bytes[33], bytes[34], bytes[35], bytes[36], bytes[37], bytes[38], bytes[39],
+    ]
+    Ipv6 {
+        version,
+        traffic,
+        flow,
+        payload_len: std.bytes.load_u16_be(bytes, 4),
+        next_header: bytes[6],
+        hop_limit: bytes[7],
+        src: btrace.model.ipv6_octets(src_oct),
+        dst: btrace.model.ipv6_octets(dst_oct),
+    }
+}
+
+/// Skip basic IPv6 extension headers and return `(next_header, payload_offset)`.
+pub fn ipv6_payload_offset(bytes: [u8]) -> (u8, u64) fails { PacketError } {
+    let hdr = decode_ipv6(bytes)?
+    loop (next: u8 = hdr.next_header, off: u64 = IPV6_HDR) {
+        if next == 0 || next == 43 || next == 60 {
+            if bytes.len() < off + 2 {
+                fail .TooShort
+            }
+            let ext_next = bytes[off]
+            let ext_len = (bytes[off + 1].to_u64() + 1) * 8
+            if bytes.len() < off + ext_len {
+                fail .TooShort
+            }
+            continue(ext_next, off + ext_len)
+        }
+        if next == 44 {
+            if bytes.len() < off + 8 {
+                fail .TooShort
+            }
+            continue(bytes[off], off + 8)
+        }
+        break (next, off)
+    }
+}
+
 /// Decode a UDP header at `offset`.
 pub fn decode_udp(bytes: [u8], offset: u64) -> Udp fails { PacketError } {
     if bytes.len() < offset + UDP_HDR {
@@ -208,18 +299,58 @@ pub fn udp_checksum(src: u32, dst: u32, udp: [u8]) -> u16 {
     if csum == 0 { 0xffff } else { csum }
 }
 
+/// Upper-layer checksum over the IPv6 pseudo-header plus `payload`.
+pub fn ipv6_pseudo_checksum(src: btrace.model.Ip, dst: btrace.model.Ip, next: u8, payload: [u8]) -> u16 {
+    let pseudo = std.bytes.Bytes.with_capacity(40 + payload.len())
+    pseudo.push_bytes(btrace.model.ipv6_bytes(src))
+    pseudo.push_bytes(btrace.model.ipv6_bytes(dst))
+    pseudo.push_u32_be(payload.len().to_u32())
+    pseudo.push_byte(0)
+    pseudo.push_byte(0)
+    pseudo.push_byte(0)
+    pseudo.push_byte(next)
+    pseudo.push_bytes(payload)
+    let csum = checksum(pseudo.view_of())
+    if csum == 0 { 0xffff } else { csum }
+}
+
+/// UDP checksum over the IPv6 pseudo-header plus the UDP datagram.
+pub fn udp6_checksum(src: btrace.model.Ip, dst: btrace.model.Ip, udp: [u8]) -> u16 {
+    ipv6_pseudo_checksum(src, dst, PROTO_UDP, udp)
+}
+
+/// ICMPv6 checksum over the IPv6 pseudo-header plus the ICMPv6 message.
+pub fn icmp6_checksum(src: btrace.model.Ip, dst: btrace.model.Ip, icmp: [u8]) -> u16 {
+    ipv6_pseudo_checksum(src, dst, PROTO_ICMPV6, icmp)
+}
+
+priv fn v4_bits(ip: btrace.model.Ip) -> u32 {
+    btrace.model.ipv4_bits(ip)
+}
+
 /// Choose a non-zero Paris UDP checksum from a canonical probe.
-pub fn udp_flow(src: u32, dst: u32, src_port: u16, dst_port: u16) -> UdpFlow {
-    let probe = udp_probe_raw(src, dst, src_port, dst_port, 1, 1, 0, 16)
-    let hdr_len = IPV4_MIN_HDR
-    let udp = probe.view_of()[hdr_len..]
-    let csum = udp_checksum(src, dst, udp)
+pub fn udp_flow(src: btrace.model.Ip, dst: btrace.model.Ip, src_port: u16, dst_port: u16) -> UdpFlow {
+    if btrace.model.is_v6(dst) {
+        let probe = udp6_probe_raw(src, dst, src_port, dst_port, 1, 1, 0, 16)
+        let udp = probe.view_of()[IPV6_HDR..]
+        let csum = udp6_checksum(src, dst, udp)
+        return UdpFlow { src, dst, src_port, dst_port, checksum: csum }
+    }
+    let probe = udp_probe_raw(v4_bits(src), v4_bits(dst), src_port, dst_port, 1, 1, 0, 16)
+    let udp = probe.view_of()[IPV4_MIN_HDR..]
+    let csum = udp_checksum(v4_bits(src), v4_bits(dst), udp)
     UdpFlow { src, dst, src_port, dst_port, checksum: csum }
 }
 
 /// Choose a non-zero Paris ICMP checksum from a canonical Echo probe.
-pub fn icmp_flow(src: u32, dst: u32, ident: u16) -> IcmpFlow {
-    let probe = icmp_probe_raw(src, dst, ident, 1, 0, 16)
+pub fn icmp_flow(src: btrace.model.Ip, dst: btrace.model.Ip, ident: u16) -> IcmpFlow {
+    if btrace.model.is_v6(dst) {
+        let probe = icmp6_probe_raw(src, dst, ident, 1, 0, 16)
+        let icmp = probe.view_of()[IPV6_HDR..]
+        let csum = icmp6_checksum(src, dst, icmp)
+        return IcmpFlow { src, dst, ident, checksum: csum }
+    }
+    let probe = icmp_probe_raw(v4_bits(src), v4_bits(dst), ident, 1, 0, 16)
     let icmp = probe.view_of()[IPV4_MIN_HDR..]
     let csum = checksum(icmp)
     let stored = if csum == 0 { 0xffff } else { csum }
@@ -229,13 +360,23 @@ pub fn icmp_flow(src: u32, dst: u32, ident: u16) -> IcmpFlow {
 /// Build a Paris UDP probe: constant 5-tuple and UDP checksum, varying IP ID and payload.
 pub fn udp_probe(flow: UdpFlow, ttl: u8, probe_id: u16, payload_len: u64) -> Vec<u8> {
     let mut_len = if payload_len < 4 { 4 } else { payload_len }
-    udp_probe_raw(flow.src, flow.dst, flow.src_port, flow.dst_port, ttl, probe_id, flow.checksum, mut_len)
+    if btrace.model.is_v6(flow.dst) {
+        udp6_probe_raw(flow.src, flow.dst, flow.src_port, flow.dst_port, ttl, probe_id, flow.checksum, mut_len)
+    } else {
+        udp_probe_raw(v4_bits(flow.src), v4_bits(flow.dst), flow.src_port, flow.dst_port, ttl, probe_id, flow.checksum, mut_len)
+    }
 }
 
 /// Build a Paris ICMP Echo probe: constant checksum, varying sequence / probe ID.
 pub fn icmp_probe(flow: IcmpFlow, ttl: u8, seq: u16, payload_len: u64) -> Vec<u8> {
     let mut_len = if payload_len < 4 { 4 } else { payload_len }
-    let pkt = icmp_probe_raw(flow.src, flow.dst, flow.ident, ttl, seq, mut_len)
+    if btrace.model.is_v6(flow.dst) {
+        let pkt = icmp6_probe_raw(flow.src, flow.dst, flow.ident, ttl, seq, mut_len)
+        let buf = std.bytes.Bytes.from_vec(move pkt)
+        force_icmp6_checksum(mut buf, flow.src, flow.dst, flow.checksum)
+        return std.bytes.Bytes.into_vec(move buf)
+    }
+    let pkt = icmp_probe_raw(v4_bits(flow.src), v4_bits(flow.dst), flow.ident, ttl, seq, mut_len)
     let buf = std.bytes.Bytes.from_vec(move pkt)
     force_icmp_checksum(mut buf, flow.checksum)
     std.bytes.Bytes.into_vec(move buf)
@@ -317,6 +458,71 @@ priv fn icmp_probe_raw(src: u32, dst: u32, ident: u16, ttl: u8, seq: u16, payloa
     std.bytes.Bytes.into_vec(move pkt)
 }
 
+priv fn udp6_probe_raw(src: btrace.model.Ip, dst: btrace.model.Ip, src_port: u16, dst_port: u16, hop: u8, probe_id: u16, want_csum: u16, payload_len: u64) -> Vec<u8> {
+    let udp_len = UDP_HDR + payload_len
+    let pkt = std.bytes.Bytes.with_capacity(IPV6_HDR + udp_len)
+    let ip = Ipv6 {
+        version: 6,
+        traffic: 0,
+        flow: 0,
+        payload_len: udp_len.to_u16(),
+        next_header: PROTO_UDP,
+        hop_limit: hop,
+        src,
+        dst,
+    }
+    pkt.push_bytes(encode_ipv6(ip))
+    pkt.push_u16_be(src_port)
+    pkt.push_u16_be(dst_port)
+    pkt.push_u16_be(udp_len.to_u16())
+    pkt.push_u16_be(0)
+    pkt.push_u16_be(probe_id)
+    pkt.push_u16_be(0)
+    loop (i: u64 = 4) {
+        if i >= payload_len { break }
+        pkt.push_byte(0x70)
+        continue(i + 1)
+    }
+    if want_csum != 0 {
+        force_udp6_checksum(mut pkt, want_csum)
+    } else {
+        let csum = udp6_checksum(src, dst, pkt.view_of()[IPV6_HDR..])
+        pkt.put_u16_be(IPV6_HDR + 6, csum)
+    }
+    std.bytes.Bytes.into_vec(move pkt)
+}
+
+priv fn icmp6_probe_raw(src: btrace.model.Ip, dst: btrace.model.Ip, ident: u16, hop: u8, seq: u16, payload_len: u64) -> Vec<u8> {
+    let icmp_len = ICMP_HDR + payload_len
+    let pkt = std.bytes.Bytes.with_capacity(IPV6_HDR + icmp_len)
+    let ip = Ipv6 {
+        version: 6,
+        traffic: 0,
+        flow: 0,
+        payload_len: icmp_len.to_u16(),
+        next_header: PROTO_ICMPV6,
+        hop_limit: hop,
+        src,
+        dst,
+    }
+    pkt.push_bytes(encode_ipv6(ip))
+    pkt.push_byte(128)
+    pkt.push_byte(0)
+    pkt.push_u16_be(0)
+    pkt.push_u16_be(ident)
+    pkt.push_u16_be(seq)
+    pkt.push_u16_be(seq)
+    pkt.push_u16_be(0)
+    loop (i: u64 = 4) {
+        if i >= payload_len { break }
+        pkt.push_byte(0x62)
+        continue(i + 1)
+    }
+    let computed = icmp6_checksum(src, dst, pkt.view_of()[IPV6_HDR..])
+    pkt.put_u16_be(IPV6_HDR + 2, computed)
+    std.bytes.Bytes.into_vec(move pkt)
+}
+
 /// Rewrite the last two UDP payload bytes so the datagram checksum equals `want`.
 pub fn force_udp_checksum(mut pkt: std.bytes.Bytes, want: u16) {
     let udp_off = IPV4_MIN_HDR
@@ -335,6 +541,22 @@ pub fn force_udp_checksum(mut pkt: std.bytes.Bytes, want: u16) {
     pkt.put_u16_be(udp_off + 6, want)
 }
 
+/// Rewrite the last two IPv6 UDP payload bytes so the datagram checksum equals `want`.
+pub fn force_udp6_checksum(mut pkt: std.bytes.Bytes, want: u16) {
+    if pkt.len() < IPV6_HDR + UDP_HDR + 2 {
+        return
+    }
+    pkt.put_u16_be(IPV6_HDR + 6, 0)
+    let comp_at = pkt.len() - 2
+    pkt.put_u16_be(comp_at, 0)
+    let hdr = decode_ipv6(pkt.view_of()) ?? Ipv6 { version: 6, traffic: 0, flow: 0, payload_len: 0, next_header: PROTO_UDP, hop_limit: 0, src: btrace.model.unspecified(), dst: btrace.model.unspecified() }
+    let got = udp6_checksum(hdr.src, hdr.dst, pkt.view_of()[IPV6_HDR..])
+    let adjust = checksum_delta(got, want)
+    let current = std.bytes.load_u16_be(pkt.view_of(), comp_at)
+    pkt.put_u16_be(comp_at, add_ones(current, adjust))
+    pkt.put_u16_be(IPV6_HDR + 6, want)
+}
+
 /// Rewrite the last two ICMP payload bytes so the ICMP checksum equals `want`.
 pub fn force_icmp_checksum(mut pkt: std.bytes.Bytes, want: u16) {
     let icmp_off = IPV4_MIN_HDR
@@ -350,6 +572,21 @@ pub fn force_icmp_checksum(mut pkt: std.bytes.Bytes, want: u16) {
     let current = std.bytes.load_u16_be(pkt.view_of(), comp_at)
     pkt.put_u16_be(comp_at, add_ones(current, adjust))
     pkt.put_u16_be(icmp_off + 2, want)
+}
+
+/// Rewrite the last two ICMPv6 payload bytes so the ICMPv6 checksum equals `want`.
+pub fn force_icmp6_checksum(mut pkt: std.bytes.Bytes, src: btrace.model.Ip, dst: btrace.model.Ip, want: u16) {
+    if pkt.len() < IPV6_HDR + ICMP_HDR + 2 {
+        return
+    }
+    pkt.put_u16_be(IPV6_HDR + 2, 0)
+    let comp_at = pkt.len() - 2
+    pkt.put_u16_be(comp_at, 0)
+    let got = icmp6_checksum(src, dst, pkt.view_of()[IPV6_HDR..])
+    let adjust = checksum_delta(got, want)
+    let current = std.bytes.load_u16_be(pkt.view_of(), comp_at)
+    pkt.put_u16_be(comp_at, add_ones(current, adjust))
+    pkt.put_u16_be(IPV6_HDR + 2, want)
 }
 
 priv fn checksum_delta(got: u16, want: u16) -> u16 {
@@ -377,10 +614,33 @@ pub fn ipv4_to_darwin_hdrincl(mut pkt: Vec<u8>) {
     std.bytes.store_u16_le_slice(mut pkt, 6, frag)
 }
 
+priv fn packet_is_v6(bytes: [u8]) -> bool {
+    bytes.len() > 0 && (bytes[0] >> 4) == 6
+}
+
+priv fn udp_off_of(bytes: [u8]) -> u64 {
+    if packet_is_v6(bytes) { IPV6_HDR } else { IPV4_MIN_HDR }
+}
+
 /// True when two UDP probes share the Paris flow invariants.
 pub fn udp_flow_invariant(a: [u8], b: [u8]) -> bool {
-    if a.len() < IPV4_MIN_HDR + UDP_HDR || b.len() < IPV4_MIN_HDR + UDP_HDR {
+    let off_a = udp_off_of(a)
+    let off_b = udp_off_of(b)
+    if a.len() < off_a + UDP_HDR || b.len() < off_b + UDP_HDR {
         return false
+    }
+    if packet_is_v6(a) != packet_is_v6(b) {
+        return false
+    }
+    if packet_is_v6(a) {
+        let ah = decode_ipv6(a) ?? Ipv6 { version: 0, traffic: 0, flow: 0, payload_len: 0, next_header: 0, hop_limit: 0, src: btrace.model.unspecified(), dst: btrace.model.unspecified() }
+        let bh = decode_ipv6(b) ?? Ipv6 { version: 0, traffic: 0, flow: 0, payload_len: 0, next_header: 0, hop_limit: 0, src: btrace.model.unspecified(), dst: btrace.model.unspecified() }
+        if ah.version != 6 || bh.version != 6 {
+            return false
+        }
+        let au = decode_udp(a, IPV6_HDR) ?? Udp { src_port: 0, dst_port: 0, len: 0, checksum: 1 }
+        let bu = decode_udp(b, IPV6_HDR) ?? Udp { src_port: 1, dst_port: 1, len: 1, checksum: 2 }
+        return ah.src == bh.src && ah.dst == bh.dst && ah.next_header == bh.next_header && au.src_port == bu.src_port && au.dst_port == bu.dst_port && au.checksum == bu.checksum
     }
     let ah = decode_ipv4(a) ?? Ipv4 { version: 0, ihl: 0, tos: 0, total_len: 0, id: 0, flags_frag: 0, ttl: 0, proto: 0, checksum: 0, src: 0, dst: 0 }
     let bh = decode_ipv4(b) ?? Ipv4 { version: 0, ihl: 0, tos: 0, total_len: 0, id: 0, flags_frag: 0, ttl: 0, proto: 0, checksum: 0, src: 0, dst: 0 }
@@ -394,8 +654,23 @@ pub fn udp_flow_invariant(a: [u8], b: [u8]) -> bool {
 
 /// True when two ICMP probes share the Paris flow invariants.
 pub fn icmp_flow_invariant(a: [u8], b: [u8]) -> bool {
-    if a.len() < IPV4_MIN_HDR + ICMP_HDR || b.len() < IPV4_MIN_HDR + ICMP_HDR {
+    let off_a = udp_off_of(a)
+    let off_b = udp_off_of(b)
+    if a.len() < off_a + ICMP_HDR || b.len() < off_b + ICMP_HDR {
         return false
+    }
+    if packet_is_v6(a) != packet_is_v6(b) {
+        return false
+    }
+    if packet_is_v6(a) {
+        let ah = decode_ipv6(a) ?? Ipv6 { version: 0, traffic: 0, flow: 0, payload_len: 0, next_header: 0, hop_limit: 0, src: btrace.model.unspecified(), dst: btrace.model.unspecified() }
+        let bh = decode_ipv6(b) ?? Ipv6 { version: 0, traffic: 0, flow: 0, payload_len: 0, next_header: 0, hop_limit: 0, src: btrace.model.unspecified(), dst: btrace.model.unspecified() }
+        if ah.version != 6 || bh.version != 6 {
+            return false
+        }
+        let ai = decode_icmp_echo(a, IPV6_HDR) ?? IcmpEcho { type_: 0, code: 1, checksum: 1, ident: 0, seq: 0 }
+        let bi = decode_icmp_echo(b, IPV6_HDR) ?? IcmpEcho { type_: 1, code: 0, checksum: 2, ident: 1, seq: 1 }
+        return ah.src == bh.src && ah.dst == bh.dst && ah.next_header == bh.next_header && ai.type_ == bi.type_ && ai.code == bi.code && ai.checksum == bi.checksum && ai.ident == bi.ident
     }
     let ah = decode_ipv4(a) ?? Ipv4 { version: 0, ihl: 0, tos: 0, total_len: 0, id: 0, flags_frag: 0, ttl: 0, proto: 0, checksum: 0, src: 0, dst: 0 }
     let bh = decode_ipv4(b) ?? Ipv4 { version: 0, ihl: 0, tos: 0, total_len: 0, id: 0, flags_frag: 0, ttl: 0, proto: 0, checksum: 0, src: 0, dst: 0 }
@@ -405,4 +680,9 @@ pub fn icmp_flow_invariant(a: [u8], b: [u8]) -> bool {
     let ai = decode_icmp_echo(a, IPV4_MIN_HDR) ?? IcmpEcho { type_: 0, code: 1, checksum: 1, ident: 0, seq: 0 }
     let bi = decode_icmp_echo(b, IPV4_MIN_HDR) ?? IcmpEcho { type_: 1, code: 0, checksum: 2, ident: 1, seq: 1 }
     ah.src == bh.src && ah.dst == bh.dst && ah.proto == bh.proto && ai.type_ == bi.type_ && ai.code == bi.code && ai.checksum == bi.checksum && ai.ident == bi.ident
+}
+
+/// Transport offset of a dual-stack probe (IPv4 20 or IPv6 40).
+pub fn l4_offset(bytes: [u8]) -> u64 {
+    udp_off_of(bytes)
 }

@@ -11,6 +11,7 @@ pub enum ProbeError {
 pub struct Reply {
     pub bytes: Vec<u8>
     pub rtt_ns: u64
+    pub src: btrace.model.Ip
 }
 
 /// One scripted hop for `ProbeIo.Fake`.
@@ -19,7 +20,7 @@ pub struct Reply {
 @derive(Copy, Eq, Show)
 pub struct ScriptHop {
     pub ttl: u8
-    pub addr: u32
+    pub addr: btrace.model.Ip
     pub rtt_ns: u64
     pub kind: btrace.model.HopKind
     pub code: u8
@@ -30,22 +31,22 @@ pub struct ScriptHop {
 
 /// Scripted topology replayed without raw sockets.
 pub struct Topology {
-    pub src: u32
+    pub src: btrace.model.Ip
     pub hops: Vec<ScriptHop>
 }
 
 /// Send probes and receive ICMP replies.
 pub service ProbeIo {
-    fn source_ip() -> u32;
+    fn source_ip() -> btrace.model.Ip;
     fn send_probe(ttl: u8, packet: [u8]) -> () fails { ProbeError };
     fn recv_reply(wait_ns: u64) -> Option<Reply> fails { ProbeError };
 }
 
-@derive(Copy)
 pub struct LiveState {
     priv send_raw: i32
     priv recv_raw: i32
-    priv src: u32
+    priv src: btrace.model.Ip
+    priv dest: btrace.model.Ip
     priv proto: btrace.model.Proto
     priv sent_ns: u64
 }
@@ -67,17 +68,27 @@ priv fn io_detail(err: std.os.Errno) -> ProbeError {
     }
 }
 
-priv fn discover_src(dest: u32) -> u32 needs { std.os.Libc } fails { ProbeError } {
-    let raw = std.os.Libc.socket(std.os.AF_INET, std.os.SOCK_DGRAM, std.os.IPPROTO_UDP) catch {
+priv fn socket_addr(ip: btrace.model.Ip, port: u16) -> std.sys.SocketAddr {
+    std.sys.SocketAddr.from_ip(btrace.model.to_sys(ip), port)
+}
+
+priv fn discover_src(dest: btrace.model.Ip) -> btrace.model.Ip needs { std.os.Libc } fails { ProbeError } {
+    let v6 = btrace.model.is_v6(dest)
+    let family = if v6 { btrace.sys_sock.af_inet6() } else { std.os.AF_INET }
+    let raw = std.os.Libc.socket(family, std.os.SOCK_DGRAM, std.os.IPPROTO_UDP) catch {
         err => fail io_detail(err),
     }
     let fd = std.os.from_raw(raw)
     defer std.os.close_quiet(move fd)
-    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(dest), 33434)
+    let addr = socket_addr(dest, 33434)
     try { std.os.connect_fd(fd, addr)? } catch {
         err => fail io_detail(err),
     }
-    let sa = std.os.sockaddr_in(0, 0)
+    let sa = if v6 {
+        std.os.sockaddr_in6(0, [0; 16], 0)
+    } else {
+        std.os.sockaddr_in(0, 0)
+    }
     let len = std.os.SockLen { len: 128 }
     try { std.os.Libc.getsockname(raw, mut sa, mut len)? } catch {
         err => fail io_detail(err),
@@ -85,61 +96,93 @@ priv fn discover_src(dest: u32) -> u32 needs { std.os.Libc } fails { ProbeError 
     let decoded = std.os.sockaddr_decode(sa, len.len) catch {
         err => fail io_detail(err),
     }
-    match decoded.ip() {
-        .V4(ip) => std.sys.Ipv4Addr.bits(ip),
-        .V6(_) => 0,
-    }
+    btrace.model.from_sys(decoded.ip())
 }
 
-priv fn open_live(dest: u32, proto: btrace.model.Proto) -> LiveState needs { std.os.Libc } fails { ProbeError } {
-    let recv_raw = std.os.Libc.socket(std.os.AF_INET, btrace.sys_sock.SOCK_RAW, btrace.sys_sock.IPPROTO_ICMP) catch {
-        err => fail io_detail(err),
+priv fn open_live(dest: btrace.model.Ip, proto: btrace.model.Proto) -> LiveState needs { std.os.Libc } fails { ProbeError } {
+    let v6 = btrace.model.is_v6(dest)
+    let recv_raw = if v6 {
+        std.os.Libc.socket(btrace.sys_sock.af_inet6(), btrace.sys_sock.SOCK_RAW, btrace.sys_sock.IPPROTO_ICMPV6) catch {
+            err => fail io_detail(err),
+        }
+    } else {
+        std.os.Libc.socket(std.os.AF_INET, btrace.sys_sock.SOCK_RAW, btrace.sys_sock.IPPROTO_ICMP) catch {
+            err => fail io_detail(err),
+        }
     }
     let send_raw = if proto is .Udp {
-        std.os.Libc.socket(std.os.AF_INET, btrace.sys_sock.SOCK_RAW, btrace.sys_sock.IPPROTO_RAW) catch {
-            err => {
-                std.os.close_quiet(std.os.from_raw(recv_raw))
-                fail io_detail(err)
-            },
+        if v6 {
+            std.os.Libc.socket(btrace.sys_sock.af_inet6(), btrace.sys_sock.SOCK_RAW, btrace.sys_sock.IPPROTO_UDP) catch {
+                err => {
+                    std.os.close_quiet(std.os.from_raw(recv_raw))
+                    fail io_detail(err)
+                },
+            }
+        } else {
+            std.os.Libc.socket(std.os.AF_INET, btrace.sys_sock.SOCK_RAW, btrace.sys_sock.IPPROTO_RAW) catch {
+                err => {
+                    std.os.close_quiet(std.os.from_raw(recv_raw))
+                    fail io_detail(err)
+                },
+            }
         }
     } else {
         recv_raw
     }
-    if proto is .Udp {
+    if proto is .Udp && !v6 {
         try { std.os.Libc.setsockopt(send_raw, btrace.sys_sock.IPPROTO_IP, btrace.sys_sock.ip_hdrincl(), std.os.SockOpt { value: 1 }, 4)? } catch {
             err => {
-                close_live(LiveState { send_raw, recv_raw, src: 0, proto, sent_ns: 0 })
+                close_live(LiveState { send_raw, recv_raw, src: btrace.model.unspecified(), dest, proto, sent_ns: 0 })
                 fail io_detail(err)
             },
         }
     }
     try { std.os.fcntl_nonblocking(recv_raw, true)? } catch {
         err => {
-            close_live(LiveState { send_raw, recv_raw, src: 0, proto, sent_ns: 0 })
+            close_live(LiveState { send_raw, recv_raw, src: btrace.model.unspecified(), dest, proto, sent_ns: 0 })
             fail io_detail(err)
         },
     }
     let src = discover_src(dest)?
-    LiveState { send_raw, recv_raw, src, proto, sent_ns: 0 }
+    LiveState { send_raw, recv_raw, src, dest, proto, sent_ns: 0 }
 }
 
 priv fn release_live(move state: Shared<Mutex<LiveState>>) needs { std.os.Libc } {
     Shared.release_mutex_with(move state) { move live => close_live(live) }
 }
 
-priv fn live_src(state: Shared<Mutex<LiveState>>) -> u32 {
+priv fn live_src(state: Shared<Mutex<LiveState>>) -> btrace.model.Ip {
     Shared.with_mutex(state) { mut live => live.src }
 }
 
-priv fn live_send(state: Shared<Mutex<LiveState>>, dest: u32, ttl: u8, packet: [u8]) -> () needs { std.os.Libc, std.sys.Clock } fails { ProbeError } {
+priv fn set_hops(fd: i32, v6: bool, ttl: u8) -> () needs { std.os.Libc } fails { ProbeError } {
+    let rc = if v6 {
+        try { std.os.Libc.setsockopt(fd, btrace.sys_sock.IPPROTO_IPV6, btrace.sys_sock.ipv6_unicast_hops(), std.os.SockOpt { value: ttl.to_i32() }, 4)? } catch {
+            err => fail io_detail(err),
+        }
+    } else {
+        try { std.os.Libc.setsockopt(fd, btrace.sys_sock.IPPROTO_IP, btrace.sys_sock.ip_ttl(), std.os.SockOpt { value: ttl.to_i32() }, 4)? } catch {
+            err => fail io_detail(err),
+        }
+    }
+    if rc < 0 {
+        fail .Io { detail: "setsockopt hop limit" }
+    }
+}
+
+priv fn live_send(state: Shared<Mutex<LiveState>>, dest: btrace.model.Ip, ttl: u8, packet: [u8]) -> () needs { std.os.Libc, std.sys.Clock } fails { ProbeError } {
     Shared.with_mutex(state) { mut live =>
+        let v6 = btrace.model.is_v6(dest)
         if live.proto is .Icmp {
-            try { std.os.Libc.setsockopt(live.send_raw, btrace.sys_sock.IPPROTO_IP, btrace.sys_sock.ip_ttl(), std.os.SockOpt { value: ttl.to_i32() }, 4)? } catch {
-                err => fail io_detail(err),
+            set_hops(live.send_raw, v6, ttl)?
+            let payload = if v6 {
+                if packet.len() > btrace.packet.IPV6_HDR { packet[btrace.packet.IPV6_HDR..] } else { packet }
+            } else if packet.len() > 20 {
+                packet[20..]
+            } else {
+                packet
             }
-            let payload = if packet.len() > 20 { packet[20..] } else { packet }
-            let dest_ip = if packet.len() >= 20 { std.bytes.load_u32_be(packet, 16) } else { dest }
-            let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(dest_ip), 0)
+            let addr = socket_addr(dest, 0)
             let fd = std.os.from_raw(live.send_raw)
             let sent = try { std.os.send_to(fd, addr, payload)? } catch {
                 err => {
@@ -151,11 +194,26 @@ priv fn live_send(state: Shared<Mutex<LiveState>>, dest: u32, ttl: u8, packet: [
             if sent != payload.len() {
                 fail .Io { detail: "short ICMP send" }
             }
+        } else if v6 {
+            set_hops(live.send_raw, true, ttl)?
+            let payload = if packet.len() > btrace.packet.IPV6_HDR { packet[btrace.packet.IPV6_HDR..] } else { packet }
+            let addr = socket_addr(dest, 0)
+            let fd = std.os.from_raw(live.send_raw)
+            let sent = try { std.os.send_to(fd, addr, payload)? } catch {
+                err => {
+                    let _ = std.os.into_raw(move fd)
+                    fail io_detail(err)
+                },
+            }
+            let _ = std.os.into_raw(move fd)
+            if sent != payload.len() {
+                fail .Io { detail: "short UDP send" }
+            }
         } else {
             let wire = packet.to_vec()
             btrace.sys_sock.prepare_hdrincl(mut wire)
-            let dest_ip = if packet.len() >= 20 { std.bytes.load_u32_be(packet, 16) } else { dest }
-            let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(dest_ip), 0)
+            let dest_ip = if packet.len() >= 20 { btrace.model.ipv4(std.bytes.load_u32_be(packet, 16)) } else { dest }
+            let addr = socket_addr(dest_ip, 0)
             let fd = std.os.from_raw(live.send_raw)
             let sent = try { std.os.send_to(fd, addr, wire)? } catch {
                 err => {
@@ -170,6 +228,10 @@ priv fn live_send(state: Shared<Mutex<LiveState>>, dest: u32, ttl: u8, packet: [
         }
         live.sent_ns = std.sys.Clock.now()
     }
+}
+
+priv fn peer_ip(info: std.sys.DatagramInfo) -> btrace.model.Ip {
+    btrace.model.from_sys(std.sys.SocketAddr.ip(info.addr))
 }
 
 priv fn live_recv(state: Shared<Mutex<LiveState>>, wait_ns: u64) -> Option<Reply> needs { std.os.Libc, std.sys.Clock } fails { ProbeError } {
@@ -213,20 +275,20 @@ priv fn live_recv(state: Shared<Mutex<LiveState>>, wait_ns: u64) -> Option<Reply
         let bytes = buf[0..got.len].to_vec()
         let sent_ns = Shared.with_mutex(state) { mut live => live.sent_ns }
         let rtt = std.sys.Clock.now() - sent_ns
-        break .Some(Reply { bytes, rtt_ns: rtt })
+        break .Some(Reply { bytes, rtt_ns: rtt, src: peer_ip(got) })
     }
 }
 
 /// Open live sockets and wrap them for `ProbeIo.Live`.
-pub fn open_live_shared(dest: u32, proto: btrace.model.Proto) -> Shared<Mutex<LiveState>> needs { std.os.Libc } fails { ProbeError } {
+pub fn open_live_shared(dest: btrace.model.Ip, proto: btrace.model.Proto) -> Shared<Mutex<LiveState>> needs { std.os.Libc } fails { ProbeError } {
     let opened = open_live(dest, proto)?
     Shared.new_mutex(move opened)
 }
 
 /// Live raw-socket probe I/O.
-pub layer ProbeIo.Live(dest: u32, move state: Shared<Mutex<LiveState>>): ProbeIo needs { std.os.Libc, std.sys.Clock } {
+pub layer ProbeIo.Live(dest: btrace.model.Ip, move state: Shared<Mutex<LiveState>>): ProbeIo needs { std.os.Libc, std.sys.Clock } {
     defer release_live(move state)
-    fn source_ip() -> u32 {
+    fn source_ip() -> btrace.model.Ip {
         live_src(state)
     }
     fn send_probe(ttl: u8, packet: [u8]) -> () fails { ProbeError } {
@@ -238,14 +300,15 @@ pub layer ProbeIo.Live(dest: u32, move state: Shared<Mutex<LiveState>>): ProbeIo
 }
 
 priv fn packet_flow_id(proto: btrace.model.Proto, packet: [u8]) -> u64 {
-    if packet.len() < 28 {
+    let off = btrace.packet.l4_offset(packet)
+    if packet.len() < off + 8 {
         return 0
     }
     if proto is .Udp {
-        let dport = std.bytes.load_u16_be(packet, 22)
+        let dport = std.bytes.load_u16_be(packet, off + 2)
         if dport < btrace.DEFAULT_UDP_PORT { 0 } else { (dport - btrace.DEFAULT_UDP_PORT).to_u64() }
     } else {
-        let ident = std.bytes.load_u16_be(packet, 24)
+        let ident = std.bytes.load_u16_be(packet, off + 4)
         if ident < 0xb100 { 0 } else { (ident - 0xb100).to_u64() }
     }
 }
@@ -265,7 +328,7 @@ priv fn find_hop(topo: Topology, ttl: u8, flow_id: u64) -> Option<ScriptHop> {
 }
 
 pub struct FakeState {
-    priv src: u32
+    priv src: btrace.model.Ip
     priv topo: Topology
     priv proto: btrace.model.Proto
     priv flow_udp: btrace.packet.UdpFlow
@@ -279,7 +342,7 @@ priv fn release_fake(move state: Shared<Mutex<FakeState>>) {
     Shared.release_mutex(move state)
 }
 
-priv fn fake_src(state: Shared<Mutex<FakeState>>) -> u32 {
+priv fn fake_src(state: Shared<Mutex<FakeState>>) -> btrace.model.Ip {
     Shared.with_mutex(state) { mut fake => fake.src }
 }
 
@@ -287,11 +350,16 @@ priv fn fake_send(state: Shared<Mutex<FakeState>>, ttl: u8, packet: [u8]) {
     Shared.with_mutex(state) { mut fake =>
         fake.last_ttl = ttl
         fake.last_packet = packet.to_vec()
-        if packet.len() >= 28 {
+        let off = btrace.packet.l4_offset(packet)
+        if packet.len() >= off + 8 {
             if fake.proto is .Udp {
-                fake.last_seq = std.bytes.load_u16_be(packet, 4)
+                if btrace.model.is_v6(fake.src) {
+                    fake.last_seq = std.bytes.load_u16_be(packet, off + 8)
+                } else {
+                    fake.last_seq = std.bytes.load_u16_be(packet, 4)
+                }
             } else {
-                fake.last_seq = std.bytes.load_u16_be(packet, 26)
+                fake.last_seq = std.bytes.load_u16_be(packet, off + 6)
             }
         }
     }
@@ -300,7 +368,7 @@ priv fn fake_send(state: Shared<Mutex<FakeState>>, ttl: u8, packet: [u8]) {
 priv fn fake_recv(state: Shared<Mutex<FakeState>>) -> Option<Reply> {
     Shared.with_mutex(state) { mut fake =>
         let flow_id = packet_flow_id(fake.proto, fake.last_packet)
-        let hop = find_hop(fake.topo, fake.last_ttl, flow_id) ?? ScriptHop { ttl: fake.last_ttl, addr: 0, rtt_ns: 0, kind: .Silent, code: 0, drop_mask: 0xffff, flow_id, any_flow: true }
+        let hop = find_hop(fake.topo, fake.last_ttl, flow_id) ?? ScriptHop { ttl: fake.last_ttl, addr: btrace.model.unspecified(), rtt_ns: 0, kind: .Silent, code: 0, drop_mask: 0xffff, flow_id, any_flow: true }
         let seq = if fake.last_seq == 0 { 1 } else { fake.last_seq }
         let bit: u64 = 1 << ((seq - 1) % 16).to_u64()
         if hop.kind is .Silent || (hop.drop_mask & bit) != 0 {
@@ -308,8 +376,9 @@ priv fn fake_recv(state: Shared<Mutex<FakeState>>) -> Option<Reply> {
         } else {
             let bytes = if hop.kind is .Destination {
                 if fake.proto is .Icmp {
-                    let ident = if fake.last_packet.len() >= 26 { std.bytes.load_u16_be(fake.last_packet, 24) } else { fake.flow_icmp.ident }
-                    let dest = if fake.last_packet.len() >= 20 { std.bytes.load_u32_be(fake.last_packet, 16) } else { fake.flow_icmp.dst }
+                    let off = btrace.packet.l4_offset(fake.last_packet)
+                    let ident = if fake.last_packet.len() >= off + 6 { std.bytes.load_u16_be(fake.last_packet, off + 4) } else { fake.flow_icmp.ident }
+                    let dest = fake.flow_icmp.dst
                     let flow = btrace.packet.icmp_flow(fake.src, dest, ident)
                     btrace.icmp.craft_echo_reply(flow, fake.last_seq)
                 } else {
@@ -320,13 +389,13 @@ priv fn fake_recv(state: Shared<Mutex<FakeState>>) -> Option<Reply> {
             } else {
                 btrace.icmp.craft_time_exceeded(hop.addr, fake.last_packet)
             }
-            Option<Reply>.Some(Reply { bytes, rtt_ns: hop.rtt_ns })
+            Option<Reply>.Some(Reply { bytes, rtt_ns: hop.rtt_ns, src: hop.addr })
         }
     }
 }
 
 /// Build Fake layer state for a scripted topology.
-pub fn fake_shared(move topo: Topology, proto: btrace.model.Proto, dest: u32) -> Shared<Mutex<FakeState>> {
+pub fn fake_shared(move topo: Topology, proto: btrace.model.Proto, dest: btrace.model.Ip) -> Shared<Mutex<FakeState>> {
     let src = topo.src
     let flow_udp = btrace.packet.udp_flow(src, dest, 33435, 33434)
     let flow_icmp = btrace.packet.icmp_flow(src, dest, 0xb100)
@@ -345,7 +414,7 @@ pub fn fake_shared(move topo: Topology, proto: btrace.model.Proto, dest: u32) ->
 /// Deterministic scripted probe I/O for rootless tests.
 pub layer ProbeIo.Fake(move state: Shared<Mutex<FakeState>>): ProbeIo {
     defer release_fake(move state)
-    fn source_ip() -> u32 {
+    fn source_ip() -> btrace.model.Ip {
         fake_src(state)
     }
     fn send_probe(ttl: u8, packet: [u8]) -> () fails { ProbeError } {

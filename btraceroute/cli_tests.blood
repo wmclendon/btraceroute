@@ -52,3 +52,26 @@ test "--flows 1 keeps a single Paris flow" {
     let cfg = to_config(a)?
     assert cfg.flows == 1
 }
+
+test "CLI parses IPv4 and IPv6 family flags" {
+    let a = parse(["-4", "1.1.1.1"])?
+    assert a.ipv4
+    let cfg = to_config(a)?
+    assert cfg.family is .V4
+    let b = parse(["-6", "::1"])?
+    assert b.ipv6
+    let cfg6 = to_config(b)?
+    assert cfg6.family is .V6
+    let both = parse(["-4", "-6", "::1"])?
+    let bad = try to_config(both)
+    assert bad.is_err()
+}
+
+test "CLI parses live graph, text, and ASCII flags" {
+    let a = parse(["--text", "--ascii", "--color", "::1"])?
+    assert a.text
+    assert a.ascii
+    assert a.color
+    let b = parse(["--plain", "127.0.0.1"])?
+    assert b.plain
+}

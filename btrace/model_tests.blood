@@ -16,3 +16,17 @@ test "ipv4_text prints dotted quads" {
     assert ipv4_text(0x7f000001) == "127.0.0.1"
     assert ipv4_text(0x08080808) == "8.8.8.8"
 }
+
+test "IPv6 parse and RFC 5952 canonical text round-trip" {
+    let a = parse_ip("2001:db8::1")?
+    assert is_v6(a)
+    assert ip_text(a) == "2001:db8::1"
+    let b = parse_ip("2001:0db8:0000:0000:0000:0000:0000:0001")?
+    assert ip_text(b) == "2001:db8::1"
+    let c = parse_ip("::1")?
+    assert ip_text(c) == "::1"
+    let d = parse_ip("::")?
+    assert ip_text(d) == "::"
+    let e = parse_ip("2001:db8:0:0:1:0:0:1")?
+    assert ip_text(e) == "2001:db8::1:0:0:1"
+}

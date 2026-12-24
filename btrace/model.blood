@@ -7,6 +7,21 @@ pub enum Proto {
     Icmp
 }
 
+/// Dual-stack IP address. IPv4 uses host-order `bits`; IPv6 uses two big-endian words.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum Ip {
+    V4(u32)
+    V6 { hi: u64, lo: u64 }
+}
+
+/// Address family requested by the CLI.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Family {
+    Auto
+    V4
+    V6
+}
+
 /// How a hop answered, if it answered.
 @derive(Copy, Eq, Show, std.Json)
 pub enum HopKind {
@@ -21,7 +36,7 @@ pub enum HopKind {
 pub struct ProbeResult {
     pub probe_idx: u64
     pub replied: bool
-    pub addr: u32
+    pub addr: Ip
     pub rtt_ns: u64
     pub kind: HopKind
     pub code: u8
@@ -33,13 +48,13 @@ pub struct Hop {
     pub ttl: u8
     pub probes: Vec<ProbeResult>
     pub kind: HopKind
-    pub addr: u32
+    pub addr: Ip
 }
 
 /// Full single-flow trace.
 @derive(std.Json)
 pub struct Trace {
-    pub target: u32
+    pub target: Ip
     pub proto: Proto
     pub hops: Vec<Hop>
     pub reached: bool
@@ -59,7 +74,7 @@ pub struct FlowTrace {
 /// One responder aggregated across flows at a TTL.
 @derive(std.Json)
 pub struct Responder {
-    pub addr: u32
+    pub addr: Ip
     pub kind: HopKind
     pub flows: Vec<u64>
     pub sent: u64
@@ -89,6 +104,7 @@ pub enum ConfigError {
     BadTtl
     BadProbes
     BadFlows
+    BadFamily
 }
 
 /// Trace configuration for the Paris engine.
@@ -106,6 +122,7 @@ pub struct Config {
     pub flows: u64 = 6
     pub mda: bool = false
     pub max_flows: u64 = 32
+    pub family: Family = .Auto
 }
 
 /// Default engine configuration. Six Paris flows fan out across ECMP.
@@ -123,7 +140,97 @@ pub fn Config.default() -> Config {
         flows: btrace.DEFAULT_FLOWS,
         mda: false,
         max_flows: btrace.DEFAULT_MAX_FLOWS,
+        family: .Auto,
     }
+}
+
+/// Unspecified IPv4 address used as the silent-hop sentinel.
+pub fn unspecified() -> Ip {
+    .V4(0)
+}
+
+/// Build an IPv4 address from host-order bits.
+pub fn ipv4(bits: u32) -> Ip {
+    .V4(bits)
+}
+
+/// Build an IPv6 address from 16 network-order octets.
+pub fn ipv6_octets(bytes: [u8; 16]) -> Ip {
+    let hi = (bytes[0].to_u64() << 56) | (bytes[1].to_u64() << 48) | (bytes[2].to_u64() << 40) | (bytes[3].to_u64() << 32) | (bytes[4].to_u64() << 24) | (bytes[5].to_u64() << 16) | (bytes[6].to_u64() << 8) | bytes[7].to_u64()
+    let lo = (bytes[8].to_u64() << 56) | (bytes[9].to_u64() << 48) | (bytes[10].to_u64() << 40) | (bytes[11].to_u64() << 32) | (bytes[12].to_u64() << 24) | (bytes[13].to_u64() << 16) | (bytes[14].to_u64() << 8) | bytes[15].to_u64()
+    .V6 { hi, lo }
+}
+
+/// Build an IPv6 address from two host-order words.
+pub fn ipv6_words(hi: u64, lo: u64) -> Ip {
+    .V6 { hi, lo }
+}
+
+/// True when `ip` is IPv6.
+pub fn is_v6(ip: Ip) -> bool {
+    ip is .V6 { .. }
+}
+
+/// True when `ip` is the silent/unspecified sentinel.
+pub fn is_unspecified(ip: Ip) -> bool {
+    match ip {
+        .V4(bits) => bits == 0,
+        .V6 { hi, lo } => hi == 0 && lo == 0,
+    }
+}
+
+/// Host-order IPv4 bits, or 0 for IPv6.
+pub fn ipv4_bits(ip: Ip) -> u32 {
+    match ip {
+        .V4(bits) => bits,
+        .V6 { hi: _, lo: _ } => 0,
+    }
+}
+
+/// Sixteen network-order octets of an IPv6 address, or zeros for IPv4.
+pub fn ipv6_bytes(ip: Ip) -> [u8; 16] {
+    match ip {
+        .V4(_) => [0; 16],
+        .V6 { hi, lo } => [
+            ((hi >> 56) & 0xff).to_u8(),
+            ((hi >> 48) & 0xff).to_u8(),
+            ((hi >> 40) & 0xff).to_u8(),
+            ((hi >> 32) & 0xff).to_u8(),
+            ((hi >> 24) & 0xff).to_u8(),
+            ((hi >> 16) & 0xff).to_u8(),
+            ((hi >> 8) & 0xff).to_u8(),
+            (hi & 0xff).to_u8(),
+            ((lo >> 56) & 0xff).to_u8(),
+            ((lo >> 48) & 0xff).to_u8(),
+            ((lo >> 40) & 0xff).to_u8(),
+            ((lo >> 32) & 0xff).to_u8(),
+            ((lo >> 24) & 0xff).to_u8(),
+            ((lo >> 16) & 0xff).to_u8(),
+            ((lo >> 8) & 0xff).to_u8(),
+            (lo & 0xff).to_u8(),
+        ],
+    }
+}
+
+/// Convert a `std.sys.IpAddr` into the dual-stack model.
+pub fn from_sys(ip: std.sys.IpAddr) -> Ip {
+    match ip {
+        .V4(v4) => .V4(std.sys.Ipv4Addr.bits(v4)),
+        .V6(v6) => ipv6_octets(std.sys.Ipv6Addr.octets(v6)),
+    }
+}
+
+/// Convert the dual-stack model into a `std.sys.IpAddr`.
+pub fn to_sys(ip: Ip) -> std.sys.IpAddr {
+    match ip {
+        .V4(bits) => .V4(std.sys.Ipv4Addr.from_bits(bits)),
+        .V6 { hi: _, lo: _ } => .V6(std.sys.Ipv6Addr.from_octets(ipv6_bytes(ip))),
+    }
+}
+
+/// Parse an IPv4 or IPv6 literal.
+pub fn parse_ip(text: str) -> Ip fails { std.Malformed } {
+    from_sys(std.sys.IpAddr.parse(text)?)
 }
 
 /// Format a host-order IPv4 address as dotted quad.
@@ -131,13 +238,18 @@ pub fn ipv4_text(addr: u32) -> str {
     std.sys.Ipv4Addr.text(std.sys.Ipv4Addr.from_bits(addr))
 }
 
+/// Format an IPv4 or RFC 5952 IPv6 address.
+pub fn ip_text(ip: Ip) -> str {
+    std.sys.IpAddr.text(to_sys(ip))
+}
+
 /// Empty hop used when every probe timed out.
 pub fn silent_hop(ttl: u8, probes: u64) -> Hop {
     loop (i: u64 = 0, results: Vec<ProbeResult> = []) {
         if i >= probes {
-            break Hop { ttl, probes: results, kind: .Silent, addr: 0 }
+            break Hop { ttl, probes: results, kind: .Silent, addr: unspecified() }
         }
-        results.push(ProbeResult { probe_idx: i, replied: false, addr: 0, rtt_ns: 0, kind: .Silent, code: 0 })
+        results.push(ProbeResult { probe_idx: i, replied: false, addr: unspecified(), rtt_ns: 0, kind: .Silent, code: 0 })
         continue(i + 1, move results)
     }
 }
