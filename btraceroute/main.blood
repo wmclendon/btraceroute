@@ -15,8 +15,8 @@ pub fn main() -> u8 needs { std.sys.Host, std.os.Libc } {
                     1
                 }
             },
-            btrace.model.ConfigError.BadProto | btrace.model.ConfigError.BadTtl | btrace.model.ConfigError.BadProbes | btrace.model.ConfigError.BadFlows | btrace.model.ConfigError.BadFamily => {
-                std.sys.Stdio.eprintln("btraceroute: invalid --proto, TTL, --probes, --flows, or address family")
+            btrace.model.ConfigError.BadProto | btrace.model.ConfigError.BadTtl | btrace.model.ConfigError.BadProbes | btrace.model.ConfigError.BadFlows | btrace.model.ConfigError.BadFamily | btrace.model.ConfigError.BadGraphics => {
+                std.sys.Stdio.eprintln("btraceroute: invalid --proto, TTL, --probes, --flows, address family, or --graphics")
                 1
             },
             btrace.engine.EngineError.PermissionDenied => {
@@ -68,6 +68,9 @@ fn run() -> u8 needs { std.sys.Host, std.os.Libc, btraceroute.rdns.NameSys } fai
     let result = outcome.result
     let stopped = outcome.stopped
     result.target_name = args.target.clone()
+    if args.snapshot.len() > 0 {
+        write_snapshot(move result.clone(), args)?
+    }
     let cache = btraceroute.rdns.Cache.new()
     if args.json {
         let text = btraceroute.render_json.render(move result, args.target, mut cache, !args.no_dns)
@@ -127,6 +130,13 @@ priv fn run_live(args: btraceroute.cli.Args, dest: btrace.model.Ip, cfg: btrace.
     let stopped = btraceroute.live.aborted(screen)
     btraceroute.live.finish(move screen)
     LiveOutcome { result: traced, stopped }
+}
+
+priv fn write_snapshot(move result: btrace.engine.TraceResult, args: btraceroute.cli.Args) -> () needs { std.sys.Fs, btraceroute.rdns.NameSys } fails { std.sys.IoError } {
+    let cache = btraceroute.rdns.Cache.new()
+    let filled = btraceroute.render_json.with_dns(move result, mut cache, !args.no_dns)
+    let png = btraceroute.render_pixel.render_png(filled, args.target, mut cache, !args.no_dns)
+    std.sys.Fs.write(args.snapshot, png)?
 }
 
 priv fn wants_live(args: btraceroute.cli.Args) -> bool needs { std.sys.Tty, std.os.Libc } {

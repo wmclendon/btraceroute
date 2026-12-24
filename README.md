@@ -1,6 +1,6 @@
 # btraceroute
 
-Paris traceroute in Blood. Phase 3 is dual-stack: IPv4 and IPv6, multi-flow ECMP discovery, a path DAG, and a live-updating Blood-motif terminal graph. `--text` / `--plain` keep the merged hop table, and `--json` writes the same document for both families.
+Paris traceroute in Blood. Dual-stack IPv4 and IPv6, multi-flow ECMP discovery, a path DAG, and a live Blood-motif visualization. Ghostty, Kitty, and WezTerm get inline PNG blood-drop graphs; older terminals fall back to a rich Unicode graph. `--text` / `--plain` keep the merged hop table, and `--json` writes the same document for both families.
 
 Pinned toolchain: **Blood 0.0.22**. Supported hosts: **Linux** and **macOS**.
 
@@ -55,6 +55,8 @@ If the process cannot open a raw socket, `btraceroute` prints the platform remed
 ./bin/btraceroute --flows 1 -n --plain 8.8.8.8
 ./bin/btraceroute --flows 6 --mda --json 1.1.1.1
 ./bin/btraceroute --ascii --flows 6 2001:db8::1
+./bin/btraceroute --graphics kitty 1.1.1.1
+./bin/btraceroute --snapshot trace.png -n 1.1.1.1
 ```
 
 | Flag | Default | Meaning |
@@ -73,9 +75,11 @@ If the process cannot open a raw socket, `btraceroute` prints the platform remed
 | `--plain` | off | Write the unstyled text table |
 | `--json` | off | Write machine-readable JSON, including the path graph |
 | `--ascii` | off | Draw the live graph with ASCII `+`, `-`, and `\|` |
+| `--graphics` | `auto` | Inline graphics: `auto`, `kitty`, `iterm2`, `unicode`, or `ascii` |
+| `--snapshot` | off | Write the blood-drop PNG graph to `FILE` |
 | `--no-color` | auto | Disable ANSI color |
 | `--color` | auto | Force ANSI color |
-| `--version` | | Print `0.1.0-alpha.3` |
+| `--version` | | Print `0.1.0-alpha.4` |
 | `--help` | | Print usage |
 
 When neither `-4` nor `-6` is passed, a literal address selects its family and a hostname uses the first matching `std.sys.Dns.resolve` result.
@@ -84,11 +88,21 @@ Each flow keeps a constant Paris identifier: UDP uses a distinct destination por
 
 `--mda` starts from `--flows` and adds flows until every hop satisfies the 95% MDA table (`n=2 → 6`, `n=3 → 11`, `n=4 → 16`, `n=5 → 21`, …), capped at 32 flows.
 
-On a TTY, the default view is the live-updating layered graph. `--text` and `--plain` write the hop table. Piped or redirected stdout falls back to the text table unless `--json` is passed. Terminals narrower than 80 columns switch the live graph to ASCII and clip long host labels.
+On a TTY, the default view is the live-updating path graph. `--graphics auto` uses the Kitty graphics protocol when `TERM_PROGRAM` is `ghostty` or `WezTerm`, when `GHOSTTY_RESOURCES_DIR` or `KITTY_WINDOW_ID` is set, or when `TERM` contains `kitty` or `ghostty`. Inside `tmux`, auto mode stays on the Unicode fallback unless `--graphics kitty` is passed. `TERM_PROGRAM=iTerm.app` selects the iTerm2 inline image protocol. Terminal.app, plain SSH, and other terminals use the rich Unicode graph: fill-level gauges `● ◕ ◑ ◔ ○` and rounded connectors with latency and loss. `--text` and `--plain` write the hop table. Piped or redirected stdout falls back to the text table unless `--json` is passed. Terminals narrower than 80 columns switch the live graph to ASCII and clip long host labels.
+
+`--snapshot FILE.png` writes the anti-aliased blood-drop PNG in any mode, including non-TTY runs. Each node is a teardrop whose crimson fill is `1 - loss`: 0% loss is a full drop, 50% is half-filled, and 100% or a silent `*` hop is an empty outline. Edges are curved arteries labeled with latency and loss.
 
 Color follows `std.sys.ColorMode`: `--no-color`, `--plain`, a non-empty `NO_COLOR`, `TERM=dumb`, or a non-TTY stdout all fall back to plain output. `--color` forces the Blood-motif palette: crimson, scarlet, ember, bone, and ash.
 
 ## Example output
+
+Inline blood-drop graph for an IPv4 ECMP diamond, including a 50%-loss hop and a 100%-loss silent hop:
+
+![IPv4 ECMP diamond with a 100%-loss silent hop](docs/images/ecmp-ipv4-blood-drops.png)
+
+The same layout on IPv6, with reverse DNS hostnames beside the addresses:
+
+![IPv6 ECMP diamond with reverse DNS](docs/images/ecmp-ipv6-blood-drops.png)
 
 Text table (`--text` or non-TTY):
 
@@ -105,20 +119,20 @@ Live Unicode graph for an IPv4 ECMP diamond:
 
 ```
 btraceroute diamond.test
-  │ src                                                       0.0%  healthy
-   │
- 1 │ 10.0.0.1                                          1.000ms  0.0%  healthy  [f 0,1]
+  │ ● src                                                       0.0%  healthy
+   │  1.000ms · 0.0%
+ 1 │ ● 10.0.0.1                                          1.000ms  0.0%  healthy  [f 0,1]
     branch [f 0] [f 1]
-   ┬───┬
- 2 │ 10.0.1.1                                          2.000ms  0.0%  healthy  [f 0]
+   ┬───┬  1.000ms · 0.0%
+ 2 │ ● 10.0.1.1                                          2.000ms  0.0%  healthy  [f 0]
    ├
- 2 │ 10.0.2.1                                          2.000ms  0.0%  healthy  [f 1]
+ 2 │ ● 10.0.2.1                                          2.000ms  0.0%  healthy  [f 1]
    ┴──
- 3 │ 10.0.3.1                                          1.000ms  0.0%  healthy  [f 0,1]
+ 3 │ ● 10.0.3.1                                          1.000ms  0.0%  healthy  [f 0,1]
    │
- 4 │ 10.0.4.1                                          1.000ms  0.0%  dest
+ 4 │ ● 10.0.4.1                                          1.000ms  0.0%  dest
 merge 10.0.3.1
-legend: healthy  degraded  lossy  silent *  loop  dest
+legend: ● 0%  ◕ 1-25%  ◑ 26-60%  ◔ 61-99%  ○ 100%  healthy  degraded  lossy  silent *  loop  dest
 ```
 
 The same diamond on IPv6 keeps the long addresses aligned:
@@ -158,10 +172,11 @@ A hop that never answers prints `*`. When several responders appear at one TTL, 
 ## Layout
 
 - `btrace/` — dual-stack packet encode/decode, Paris checksums, multi-flow identifiers, MDA stopping rule, ICMP/ICMPv6 quote matching, platform socket constants, live and fake probe I/O, single-flow and multi-flow engines, path DAG
-- `btraceroute/` — CLI, reverse DNS, text renderer, JSON renderer, layered graph renderer, live TTY redraw
+- `btraceroute/` — CLI, reverse DNS, text renderer, JSON renderer, Unicode graph renderer, pixel blood-drop renderer, Kitty/iTerm2 transport, live TTY redraw
 - `lab/ecmp-netns.sh` — Linux network-namespace IPv4 ECMP diamond
 - `lab/ecmp-netns-v6.sh` — Linux network-namespace IPv6 ECMP diamond
 - `scripts/package.sh` — host tarball and SHA-256 sidecar
+- `docs/images/` — rendered ECMP blood-drop examples
 
 OS differences (`IP_TTL` / `IPV6_UNICAST_HOPS`, `IP_HDRINCL`, `AF_INET6`, `sockaddr_in6`, Darwin host-order `ip_len`/`ip_off` under `IP_HDRINCL`) live in `btrace/sys_sock.blood` and are selected with `std.os.target()`.
 

@@ -75,3 +75,14 @@ test "CLI parses live graph, text, and ASCII flags" {
     let b = parse(["--plain", "127.0.0.1"])?
     assert b.plain
 }
+
+test "CLI parses --graphics and --snapshot" {
+    let a = parse(["--graphics", "kitty", "--snapshot", "/tmp/trace.png", "127.0.0.1"])?
+    assert a.graphics == "kitty"
+    assert a.snapshot == "/tmp/trace.png"
+    let cfg = to_config(a)?
+    assert cfg.flows == 6
+    let bad = parse(["--graphics", "sixel", "127.0.0.1"])?
+    let err = try to_config(bad)
+    assert err.is_err()
+}

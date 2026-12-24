@@ -7,6 +7,7 @@ pub struct ScreenState {
     pub dest: btrace.model.Ip
     pub started: bool
     pub aborted: bool
+    pub mode: btraceroute.term_gfx.Mode
 }
 
 /// True when stdout is a terminal that can host the live graph.
@@ -37,7 +38,10 @@ priv fn stdout_width() -> u64 needs { std.sys.Tty, std.os.Libc } {
     if raw != 1 || sized.cols == 0 { 80 } else { sized.cols.to_u64() }
 }
 
-priv fn restore_terminal() needs { std.sys.Stdio } {
+priv fn restore_terminal(mode: btraceroute.term_gfx.Mode) needs { std.sys.Stdio } {
+    if mode is .Kitty | .Iterm2 {
+        std.sys.Stdio.write_out(btraceroute.term_gfx.restore_cursor()) ?? ()
+    }
     std.sys.Stdio.write_out(btraceroute.style.SHOW_CURSOR) ?? ()
 }
 
@@ -81,7 +85,7 @@ priv fn draw(move state: ScreenState, move result: btrace.engine.TraceResult, wa
     }
     if state.aborted {
         if state.started {
-            restore_terminal()
+            restore_terminal(state.mode)
             state.started = false
         }
         return state
@@ -94,8 +98,20 @@ priv fn draw(move state: ScreenState, move result: btrace.engine.TraceResult, wa
     let color = btraceroute.style.color_enabled(state.args)
     let cache = btraceroute.rdns.Cache.new()
     let filled = btraceroute.render_json.with_dns(move result, mut cache, !state.args.no_dns)
+    if state.mode is .Kitty | .Iterm2 {
+        let png = btraceroute.render_pixel.render_png(filled, state.args.target, mut cache, !state.args.no_dns)
+        let first = state.prev_lines == 0
+        let frame = if state.mode is .Kitty {
+            btraceroute.term_gfx.kitty_redraw(png, first)
+        } else {
+            btraceroute.term_gfx.iterm2_redraw(png, first)
+        }
+        std.sys.Stdio.write_out(frame) ?? ()
+        state.prev_lines = 1
+        return state
+    }
     let opt = btraceroute.render_graph.Options.default()
-    opt.ascii = state.args.ascii || width < 80
+    opt.ascii = state.mode is .Ascii || state.args.ascii || width < 80
     opt.color = color
     opt.width = width
     opt.dns = !state.args.no_dns
@@ -114,7 +130,7 @@ priv fn draw(move state: ScreenState, move result: btrace.engine.TraceResult, wa
 priv fn release_screen(move state: Shared<Mutex<ScreenState>>) needs { std.sys.Stdio } {
     Shared.release_mutex_with(move state) { move screen =>
         if screen.started {
-            restore_terminal()
+            restore_terminal(screen.mode)
         }
     }
 }
@@ -151,8 +167,11 @@ pub fn open_watch() -> std.sys.SignalWatcher needs { std.sys.Signals } fails { s
 }
 
 /// Allocate live screen state for `Screen.Live`.
-pub fn screen_shared(move args: btraceroute.cli.Args, dest: btrace.model.Ip) -> Shared<Mutex<ScreenState>> {
-    Shared.new_mutex(ScreenState { prev_lines: 0, args, dest, started: false, aborted: false })
+pub fn screen_shared(move args: btraceroute.cli.Args, dest: btrace.model.Ip) -> Shared<Mutex<ScreenState>> needs { std.sys.Env, std.sys.Tty, std.os.Libc } {
+    let tty = stdout_is_tty()
+    let probe = btraceroute.term_gfx.probe_from_env(args, tty)
+    let mode = btraceroute.term_gfx.resolve(probe)
+    Shared.new_mutex(ScreenState { prev_lines: 0, args, dest, started: false, aborted: false, mode })
 }
 
 /// Restore the cursor and drop live screen state.
