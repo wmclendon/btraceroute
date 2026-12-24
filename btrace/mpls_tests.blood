@@ -1,0 +1,124 @@
+namespace btrace.mpls
+
+priv fn sample_label(label: u32, s: bool) -> btrace.model.MplsLabel {
+    btrace.model.MplsLabel { label, exp: 0, s, ttl: 1 }
+}
+
+priv fn v4_flow() -> btrace.packet.UdpFlow {
+    btrace.packet.udp_flow(btrace.model.ipv4(0x0a000001), btrace.model.ipv4(0x08080808), 0xc001, 33434)
+}
+
+priv fn v6(text: str) -> btrace.model.Ip {
+    btrace.model.parse_ip(text) ?? btrace.model.unspecified()
+}
+
+test "single MPLS label decodes from an IPv4 Time Exceeded extension" {
+    let probe = btrace.packet.udp_probe(v4_flow(), 2, 9, 16)
+    let labels: Vec<btrace.model.MplsLabel> = [sample_label(104200, true)]
+    let reply = btrace.icmp.craft_time_exceeded_mpls(btrace.model.ipv4(0x01020304), probe, labels)
+    let incoming = btrace.icmp.parse_incoming(reply)?
+    assert incoming.mpls.len() == 1
+    assert incoming.mpls[0].label == 104200
+    assert incoming.mpls[0].exp == 0
+    assert incoming.mpls[0].s
+    assert incoming.mpls[0].ttl == 1
+}
+
+test "multi-label MPLS stack keeps order and bottom-of-stack" {
+    let probe = btrace.packet.udp_probe(v4_flow(), 3, 4, 16)
+    let labels: Vec<btrace.model.MplsLabel> = [
+        btrace.model.MplsLabel { label: 100, exp: 1, s: false, ttl: 2 },
+        btrace.model.MplsLabel { label: 200, exp: 0, s: true, ttl: 1 },
+    ]
+    let reply = btrace.icmp.craft_time_exceeded_mpls(btrace.model.ipv4(0x01020304), probe, labels)
+    let incoming = btrace.icmp.parse_incoming(reply)?
+    assert incoming.mpls.len() == 2
+    assert incoming.mpls[0].label == 100
+    assert !incoming.mpls[0].s
+    assert incoming.mpls[1].label == 200
+    assert incoming.mpls[1].s
+    assert stack_tag(incoming.mpls) == "[MPLS: L=100/200]"
+}
+
+test "legacy 128-byte original datagram offset still finds the MPLS extension" {
+    let probe = btrace.packet.udp_probe(v4_flow(), 2, 9, 16)
+    let reply = btrace.icmp.craft_time_exceeded_mpls(btrace.model.ipv4(0x01020304), probe, [sample_label(42, true)])
+    // Rebuild with Length=0 and a 128-byte original datagram, as RFC 4884 Section 5.5.
+    let ip = btrace.packet.decode_ipv4(reply)?
+    let off = btrace.packet.ipv4_header_len(ip)
+    let icmp = reply.view_of()[off..]
+    let parsed = parse_icmp(icmp)
+    assert parsed.len() == 1
+    let rebuilt = std.bytes.Bytes.with_capacity(8 + 128 + 16)
+    rebuilt.push_bytes(icmp[0..8])
+    rebuilt.put_u16_be(4, 0)
+    rebuilt.push_byte(0)
+    rebuilt.push_byte(0)
+    rebuilt.push_u16_be(0)
+    if icmp.len() > 8 {
+        let quote = if icmp.len() - 8 < 128 { icmp.len() - 8 } else { 128 }
+        rebuilt.push_bytes(icmp[8..8 + quote])
+    }
+    loop (n: u64 = rebuilt.len()) {
+        if n >= 8 + 128 {
+            break
+        }
+        rebuilt.push_byte(0)
+        continue(n + 1)
+    }
+    let ext = encode_extension([sample_label(42, true)])
+    rebuilt.push_bytes(ext)
+    let legacy = parse_icmp(rebuilt.view_of())
+    assert legacy.len() == 1
+    assert legacy[0].label == 42
+}
+
+test "bad ICMP extension checksum is rejected cleanly" {
+    let probe = btrace.packet.udp_probe(v4_flow(), 2, 9, 16)
+    let reply = btrace.icmp.craft_time_exceeded_mpls(btrace.model.ipv4(0x01020304), probe, [sample_label(7, true)])
+    let smashed = reply.clone()
+    smashed[smashed.len() - 1] = smashed[smashed.len() - 1] ^ 0xff
+    let incoming = btrace.icmp.parse_incoming(smashed)?
+    assert incoming.mpls.len() == 0
+    assert incoming.quote is .Some(_)
+}
+
+test "non-MPLS ICMP extension objects are ignored" {
+    let probe = btrace.packet.udp_probe(v4_flow(), 2, 9, 16)
+    let reply = btrace.icmp.craft_time_exceeded(btrace.model.ipv4(0x01020304), probe)
+    let ip = btrace.packet.decode_ipv4(reply)?
+    let off = btrace.packet.ipv4_header_len(ip)
+    let icmp = reply.view_of()[off..]
+    let rebuilt = std.bytes.Bytes.new()
+    rebuilt.push_bytes(icmp)
+    rebuilt.put_u16_be(4, 0)
+    rebuilt.push_byte(0)
+    rebuilt.push_byte(((probe.len() + 3) / 4).to_u8())
+    rebuilt.push_u16_be(0)
+    // pad quote already present; append a class-2 object
+    let ext = std.bytes.Bytes.new()
+    ext.push_byte(EXT_VERSION << 4)
+    ext.push_byte(0)
+    ext.push_u16_be(0)
+    ext.push_u16_be(8)
+    ext.push_byte(2)
+    ext.push_byte(1)
+    ext.push_u32_be(0x11111111)
+    let csum = btrace.packet.checksum(ext.view_of())
+    ext.put_u16_be(2, csum)
+    rebuilt.push_bytes(ext.view_of())
+    let labels = parse_icmp(rebuilt.view_of())
+    assert labels.len() == 0
+}
+
+test "ICMPv6 Time Exceeded can carry an MPLS label stack" {
+    let src = v6("2001:db8::2")
+    let dst = v6("2001:db8::1")
+    let hop = v6("2001:db8::ff")
+    let flow = btrace.packet.udp_flow(src, dst, 0xc001, 33434)
+    let probe = btrace.packet.udp_probe(flow, 2, 9, 16)
+    let reply = btrace.icmp.craft_time_exceeded_mpls(hop, probe, [sample_label(16000, true)])
+    let incoming = btrace.icmp.parse_incoming6(reply, hop, src)?
+    assert incoming.mpls.len() == 1
+    assert incoming.mpls[0].label == 16000
+}

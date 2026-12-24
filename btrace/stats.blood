@@ -20,7 +20,7 @@ pub fn hop_stats(hop: btrace.model.Hop) -> HopStats {
             let avg = if recv == 0 { 0 } else { sum / recv }
             break HopStats { sent, recv, loss_pct: loss, min_ns, avg_ns: avg, max_ns }
         }
-        let p = hop.probes[i]
+        let p = hop.probes[i].clone()
         if p.replied {
             let next_min = if recv == 0 || p.rtt_ns < min_ns { p.rtt_ns } else { min_ns }
             let next_max = if p.rtt_ns > max_ns { p.rtt_ns } else { max_ns }

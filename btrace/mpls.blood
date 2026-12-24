@@ -1,0 +1,200 @@
+namespace btrace.mpls
+
+/// RFC 4884 ICMP extension version.
+pub const EXT_VERSION: u8 = 2
+
+/// RFC 4950 MPLS Label Stack class.
+pub const CLASS_MPLS: u8 = 1
+
+/// RFC 4950 Incoming MPLS Label Stack C-Type.
+pub const CTYPE_INCOMING: u8 = 1
+
+/// Legacy original-datagram length used when the RFC 4884 Length field is 0.
+pub const LEGACY_ORIG_LEN: u64 = 128
+
+/// Decode one 4-byte MPLS label stack entry.
+pub fn decode_entry(bytes: [u8], offset: u64) -> btrace.model.MplsLabel {
+    let word = std.bytes.load_u32_be(bytes, offset)
+    btrace.model.MplsLabel {
+        label: word >> 12,
+        exp: ((word >> 9) & 0x7).to_u8(),
+        s: ((word >> 8) & 0x1) != 0,
+        ttl: (word & 0xff).to_u8(),
+    }
+}
+
+/// Encode one 4-byte MPLS label stack entry.
+pub fn encode_entry(entry: btrace.model.MplsLabel) -> Vec<u8> {
+    let sbit: u32 = if entry.s { 256 } else { 0 }
+    let exp_bits: u32 = (entry.exp & 0x7).to_u32() << 9
+    let word = ((entry.label & 0xfffff) << 12) | exp_bits | sbit | entry.ttl.to_u32()
+    let out = std.bytes.Bytes.with_capacity(4)
+    out.push_u32_be(word)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Compact `L=104200 E=0 S=1 TTL=1` text for one label.
+pub fn entry_text(entry: btrace.model.MplsLabel) -> str {
+    let s = "L="
+    s.push_u64(entry.label.to_u64())
+    s.push(" E=")
+    s.push_u64(entry.exp.to_u64())
+    s.push(" S=")
+    s.push(if entry.s { "1" } else { "0" })
+    s.push(" TTL=")
+    s.push_u64(entry.ttl.to_u64())
+    s
+}
+
+/// Compact `104200` or `100/200` label list.
+pub fn stack_compact(labels: Vec<btrace.model.MplsLabel>) -> str {
+    let s = ""
+    loop (i: u64 = 0, out: str = s) {
+        if i >= labels.len() {
+            break out
+        }
+        if i > 0 {
+            out.push("/")
+        }
+        out.push_u64(labels[i].label.to_u64())
+        continue(i + 1, move out)
+    }
+}
+
+/// Text-table tag, e.g. `[MPLS: L=104200 E=0 S=1 TTL=1]` or stacked `L=100/200`.
+pub fn stack_tag(labels: Vec<btrace.model.MplsLabel>) -> str {
+    if labels.len() == 0 {
+        return ""
+    }
+    if labels.len() == 1 {
+        let s = "[MPLS: "
+        s.push(entry_text(labels[0]))
+        s.push("]")
+        return s
+    }
+    let s = "[MPLS: L="
+    s.push(stack_compact(labels))
+    s.push("]")
+    s
+}
+
+priv fn pad4(n: u64) -> u64 {
+    let rem = n % 4
+    if rem == 0 { n } else { n + (4 - rem) }
+}
+
+/// Original-datagram length in bytes from an ICMP Time Exceeded / Unreachable message.
+pub fn original_len(icmp: [u8]) -> u64 {
+    if icmp.len() < 8 {
+        return 0
+    }
+    let words = icmp[5]
+    if words > 0 {
+        return words.to_u64() * 4
+    }
+    if icmp.len() > 136 {
+        return LEGACY_ORIG_LEN
+    }
+    if icmp.len() > 8 { icmp.len() - 8 } else { 0 }
+}
+
+priv fn ext_offset(icmp: [u8]) -> Option<u64> {
+    let orig = original_len(icmp)
+    let off = pad4(8 + orig)
+    if off + 4 > icmp.len() {
+        return .None
+    }
+    .Some(off)
+}
+
+priv fn checksum_ok(bytes: [u8]) -> bool {
+    if bytes.len() < 4 {
+        return false
+    }
+    btrace.packet.checksum(bytes) == 0
+}
+
+/// Parse RFC 4884 / RFC 4950 MPLS labels from an ICMP error message (no outer IP header).
+/// A bad extension checksum yields an empty stack. Non-MPLS objects are skipped.
+pub fn parse_icmp(icmp: [u8]) -> Vec<btrace.model.MplsLabel> {
+    let labels: Vec<btrace.model.MplsLabel> = []
+    if icmp.len() < 8 {
+        return labels
+    }
+    let type_ = icmp[0]
+    if type_ != btrace.icmp.TIME_EXCEEDED && type_ != btrace.icmp.DEST_UNREACH && type_ != btrace.icmp.ICMP6_TIME_EXCEEDED && type_ != btrace.icmp.ICMP6_DEST_UNREACH {
+        return labels
+    }
+    if ext_offset(icmp) is .Some(off) {
+        let ext = icmp[off..]
+        let version = ext[0] >> 4
+        if version != EXT_VERSION {
+            return labels
+        }
+        if !checksum_ok(ext) {
+            return labels
+        }
+        return parse_objects(ext[4..])
+    }
+    labels
+}
+
+priv fn parse_objects(bytes: [u8]) -> Vec<btrace.model.MplsLabel> {
+    loop (off: u64 = 0, labels: Vec<btrace.model.MplsLabel> = []) {
+        if off + 4 > bytes.len() {
+            break labels
+        }
+        let obj_len = std.bytes.load_u16_be(bytes, off).to_u64()
+        if obj_len < 4 || off + obj_len > bytes.len() {
+            break labels
+        }
+        let class_num = bytes[off + 2]
+        let c_type = bytes[off + 3]
+        if class_num == CLASS_MPLS && c_type == CTYPE_INCOMING {
+            let payload = off + 4
+            let end = off + obj_len
+            let decoded = loop (p: u64 = payload, acc: Vec<btrace.model.MplsLabel> = labels) {
+                if p + 4 > end {
+                    break acc
+                }
+                acc.push(decode_entry(bytes, p))
+                continue(p + 4, move acc)
+            }
+            labels = decoded
+        }
+        continue(off + obj_len, move labels)
+    }
+}
+
+/// Build an RFC 4884 extension carrying one Incoming MPLS Label Stack object.
+pub fn encode_extension(labels: Vec<btrace.model.MplsLabel>) -> Vec<u8> {
+    let payload_len = labels.len() * 4
+    let obj_len = 4 + payload_len
+    let ext_len = 4 + obj_len
+    let out = std.bytes.Bytes.with_capacity(ext_len)
+    out.push_byte(EXT_VERSION << 4)
+    out.push_byte(0)
+    out.push_u16_be(0)
+    out.push_u16_be(obj_len.to_u16())
+    out.push_byte(CLASS_MPLS)
+    out.push_byte(CTYPE_INCOMING)
+    for lab in labels {
+        out.push_bytes(encode_entry(lab))
+    }
+    let csum = btrace.packet.checksum(out.view_of())
+    out.put_u16_be(2, csum)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// True when two stacks carry the same labels in the same order.
+pub fn same_stack(a: Vec<btrace.model.MplsLabel>, b: Vec<btrace.model.MplsLabel>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}

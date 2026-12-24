@@ -13,6 +13,12 @@ test "Linux and macOS socket constants stay isolated" {
         assert ni_namereqd() == 4
         assert af_inet6() == 30
         assert ipv6_unicast_hops() == 4
+    } else if std.os.target() is .Windows {
+        assert ip_ttl() == 4
+        assert ip_hdrincl() == 2
+        assert ni_namereqd() == 4
+        assert af_inet6() == 23
+        assert ipv6_unicast_hops() == 4
     } else {
         assert ip_ttl() == 2
         assert ip_hdrincl() == 3
@@ -30,6 +36,8 @@ test "privilege hint names the current platform remedy" {
     let hint = privilege_hint()
     if std.os.target() is .MacOs {
         assert hint.contains("sudo btraceroute")
+    } else if std.os.target() is .Windows {
+        assert hint.contains("Windows live traceroute is not supported")
     } else {
         assert hint.contains("CAP_NET_RAW")
     }

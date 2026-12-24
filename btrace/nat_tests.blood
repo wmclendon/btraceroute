@@ -1,0 +1,76 @@
+namespace btrace.nat
+
+priv fn v4_flow() -> btrace.packet.UdpFlow {
+    btrace.packet.udp_flow(btrace.model.ipv4(0x0a000001), btrace.model.ipv4(0x08080808), 0xc001, 33434)
+}
+
+test "quoted source IP mismatch is detected as NAT" {
+    let flow = v4_flow()
+    let probe = btrace.packet.udp_probe(flow, 2, 9, 16)
+    let reply = btrace.icmp.craft_time_exceeded(btrace.model.ipv4(0x01020304), probe)
+    let rewritten = rewrite_quoted_src_v4(move reply, 0xcb007101)
+    let incoming = btrace.icmp.parse_incoming(rewritten)?
+    let quote = incoming.quote ?? btrace.icmp.Quote { src: btrace.model.unspecified(), dst: btrace.model.unspecified(), proto: 0, ip_id: 0, ttl: 0, sport: 0, dport: 0, udp_csum: 0, icmp_ident: 0, icmp_seq: 0, icmp_csum: 0 }
+    assert btrace.icmp.match_udp(quote, flow, 9)
+    let hit = detect(quote, flow.src, flow.src_port, flow.checksum, 0, .Udp)
+    assert hit.detected
+    assert hit.detail.contains("source IP rewritten")
+}
+
+test "quoted source port rewrite is detected as NAT" {
+    let flow = v4_flow()
+    let probe = btrace.packet.udp_probe(flow, 2, 9, 16)
+    let reply = btrace.icmp.craft_time_exceeded(btrace.model.ipv4(0x01020304), probe)
+    let rewritten = rewrite_quoted_sport_v4(move reply, 40000)
+    let incoming = btrace.icmp.parse_incoming(rewritten)?
+    let quote = incoming.quote ?? btrace.icmp.Quote { src: btrace.model.unspecified(), dst: btrace.model.unspecified(), proto: 0, ip_id: 0, ttl: 0, sport: 0, dport: 0, udp_csum: 0, icmp_ident: 0, icmp_seq: 0, icmp_csum: 0 }
+    assert btrace.icmp.match_udp(quote, flow, 9)
+    let hit = detect(quote, flow.src, flow.src_port, flow.checksum, 0, .Udp)
+    assert hit.detected
+    assert hit.detail.contains("source port rewritten")
+}
+
+test "ICMPv6 quoted source IP mismatch is detected as NAT" {
+    let src = btrace.model.parse_ip("2001:db8::2")?
+    let dst = btrace.model.parse_ip("2001:db8::1")?
+    let hop = btrace.model.parse_ip("2001:db8::ff")?
+    let flow = btrace.packet.udp_flow(src, dst, 0xc001, 33434)
+    let probe = btrace.packet.udp_probe(flow, 2, 9, 16)
+    let reply = btrace.icmp.craft_time_exceeded(hop, probe)
+    let rewritten = rewrite_quoted_src_v6(move reply, btrace.model.parse_ip("2001:db8:ffff::1")?, hop, src)
+    let incoming = btrace.icmp.parse_incoming6(rewritten, hop, src)?
+    let quote = incoming.quote ?? btrace.icmp.Quote { src: btrace.model.unspecified(), dst: btrace.model.unspecified(), proto: 0, ip_id: 0, ttl: 0, sport: 0, dport: 0, udp_csum: 0, icmp_ident: 0, icmp_seq: 0, icmp_csum: 0, payload_id: 0 }
+    assert btrace.icmp.match_udp(quote, flow, 9)
+    let hit = detect(quote, flow.src, flow.src_port, flow.checksum, 0, .Udp)
+    assert hit.detected
+    assert hit.detail.contains("source IP rewritten")
+}
+
+test "clean quoted packet is not flagged as NAT" {
+    let flow = v4_flow()
+    let probe = btrace.packet.udp_probe(flow, 2, 9, 16)
+    let reply = btrace.icmp.craft_time_exceeded(btrace.model.ipv4(0x01020304), probe)
+    let incoming = btrace.icmp.parse_incoming(reply)?
+    let quote = incoming.quote ?? btrace.icmp.Quote { src: btrace.model.unspecified(), dst: btrace.model.unspecified(), proto: 0, ip_id: 0, ttl: 0, sport: 0, dport: 0, udp_csum: 0, icmp_ident: 0, icmp_seq: 0, icmp_csum: 0 }
+    let hit = detect(quote, flow.src, flow.src_port, flow.checksum, 0, .Udp)
+    assert !hit.detected
+}
+
+test "Fake topology NAT rewrite still matches the probe and flags the hop" {
+    let hops: Vec<btrace.probe_io.ScriptHop> = []
+    hops.push(btrace.probe_io.ScriptHop { ttl: 1, addr: btrace.model.ipv4(0x0a000001), rtt_ns: 1_000_000, kind: .TimeExceeded, code: 0, drop_mask: 0, nat_src: true, nat_sport: true })
+    hops.push(btrace.probe_io.ScriptHop { ttl: 2, addr: btrace.model.ipv4(0x08080808), rtt_ns: 2_000_000, kind: .Destination, code: 3, drop_mask: 0 })
+    let topo = btrace.probe_io.Topology { src: btrace.model.ipv4(0x0a000002), hops }
+    let cfg = btrace.model.Config.default()
+    cfg.flows = 1
+    cfg.max_ttl = 4
+    cfg.probes = 1
+    cfg.wait_ns = 1_000_000
+    provide { std.sys.Clock.Live, btrace.probe_io.ProbeIo.Fake(btrace.probe_io.fake_shared(topo, .Udp, btrace.model.ipv4(0x08080808))) } {
+        let result = btrace.engine.trace_flows(btrace.model.ipv4(0x08080808), cfg)?
+        assert result.reached
+        assert result.nat_detected
+        assert result.hops[0].responders[0].nat_detected
+        assert btrace.graph.path_nat(result.graph)
+    }
+}

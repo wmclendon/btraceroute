@@ -293,6 +293,10 @@ priv fn node_subline(node: btrace.graph.Node, secondary: str) -> str {
     s
 }
 
+priv fn tag_fill(node: btrace.graph.Node) -> str {
+    if node.nat_detected { scarlet() } else { ember() }
+}
+
 priv fn push_drop(mut out: str, id: u64, cx: f64, cy: f64, loss_pct: f64, dest: bool, source: bool, looped: bool, silent: bool) {
     let loss = std.f64.clamp(loss_pct, 0.0, 100.0)
     let fill_ratio = 1.0 - loss / 100.0
@@ -595,6 +599,7 @@ pub fn render(result: btrace.engine.TraceResult, target_name: str, mut cache: bt
         out.push("</text>\n")
         let secondary = host_secondary(node, primary)
         let sub = node_subline(node, secondary)
+        let extra = btrace.graph.node_tags(node)
         out.push("<text x=\"")
         out.push(fmt_num(p.card_x + 10.0))
         out.push("\" y=\"")
@@ -603,6 +608,13 @@ pub fn render(result: btrace.engine.TraceResult, target_name: str, mut cache: bt
         out.push(ash())
         out.push("\" font-family=\"ui-monospace, SFMono-Regular, Menlo, Consolas, monospace\" font-size=\"12\">")
         out.push(xml_escape(sub))
+        if extra.len() > 0 {
+            out.push("<tspan fill=\"")
+            out.push(tag_fill(node))
+            out.push("\">  ")
+            out.push(xml_escape(extra))
+            out.push("</tspan>")
+        }
         out.push("</text>\n")
         continue(i + 1)
     }

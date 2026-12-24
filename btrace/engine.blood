@@ -19,6 +19,7 @@ pub struct TraceResult {
     pub hops: Vec<btrace.model.MergedHop>
     pub reached: bool
     pub graph: btrace.graph.PathGraph
+    pub nat_detected: bool = false
 }
 
 /// Incremental path-graph updates while a trace is running.
@@ -228,6 +229,7 @@ priv fn finish_result(dest: btrace.model.Ip, cfg: btrace.model.Config, src: btra
     let hops = merge_hops(flows, cfg)
     let reached = any_reached(flows)
     let graph = btrace.graph.build(src, dest, flows)
+    let nat_detected = btrace.graph.path_nat(graph)
     TraceResult {
         target: dest,
         target_name: btrace.model.ip_text(dest),
@@ -238,6 +240,7 @@ priv fn finish_result(dest: btrace.model.Ip, cfg: btrace.model.Config, src: btra
         hops,
         reached,
         graph,
+        nat_detected,
     }
 }
 
@@ -293,16 +296,41 @@ priv fn send_wait(dest: btrace.model.Ip, cfg: btrace.model.Config, udp: btrace.p
     try { btrace.probe_io.ProbeIo.send_probe(ttl, packet)? } catch {
         err => fail from_probe(err),
     }
-    wait_match(cfg, dest, udp, icmp, tcp, id, seq)?
+    wait_match(cfg, dest, udp, icmp, tcp, id, seq, packet)?
 }
 
 priv fn silent_probe(id: u16) -> btrace.model.ProbeResult {
-    btrace.model.ProbeResult { probe_idx: id.to_u64(), replied: false, addr: btrace.model.unspecified(), rtt_ns: 0, kind: .Silent, code: 0 }
+    btrace.model.ProbeResult { probe_idx: id.to_u64(), replied: false, addr: btrace.model.unspecified(), rtt_ns: 0, kind: .Silent, code: 0, mpls: [], nat_detected: false, nat_detail: "" }
+}
+
+priv fn replied_probe(id: u16, addr: btrace.model.Ip, rtt_ns: u64, kind: btrace.model.HopKind, code: u8, move mpls: Vec<btrace.model.MplsLabel>, move nat: btrace.nat.NatHit) -> btrace.model.ProbeResult {
+    btrace.model.ProbeResult {
+        probe_idx: id.to_u64(),
+        replied: true,
+        addr,
+        rtt_ns,
+        kind,
+        code,
+        mpls,
+        nat_detected: nat.detected,
+        nat_detail: nat.detail,
+    }
+}
+
+priv fn nat_of(quote: btrace.icmp.Quote, cfg: btrace.model.Config, udp: btrace.packet.UdpFlow, icmp: btrace.packet.IcmpFlow, tcp: btrace.packet.TcpFlow) -> btrace.nat.NatHit {
+    if cfg.proto is .Udp {
+        btrace.nat.detect(quote, udp.src, udp.src_port, udp.checksum, 0, cfg.proto)
+    } else if cfg.proto is .Tcp {
+        btrace.nat.detect(quote, tcp.src, tcp.src_port, 0, 0, cfg.proto)
+    } else {
+        btrace.nat.detect(quote, icmp.src, 0, icmp.checksum, icmp.ident, cfg.proto)
+    }
 }
 
 priv const PULSE_TICK_NS: u64 = 80_000_000
 
-priv fn wait_match(cfg: btrace.model.Config, dest: btrace.model.Ip, udp: btrace.packet.UdpFlow, icmp: btrace.packet.IcmpFlow, tcp: btrace.packet.TcpFlow, id: u16, seq: u32) -> btrace.model.ProbeResult needs { btrace.probe_io.ProbeIo, std.sys.Clock, TraceProgress } fails { EngineError } {
+priv fn wait_match(cfg: btrace.model.Config, dest: btrace.model.Ip, udp: btrace.packet.UdpFlow, icmp: btrace.packet.IcmpFlow, tcp: btrace.packet.TcpFlow, id: u16, seq: u32, sent: [u8]) -> btrace.model.ProbeResult needs { btrace.probe_io.ProbeIo, std.sys.Clock, TraceProgress } fails { EngineError } {
+    let _ = sent
     let deadline = std.sys.Clock.now() + cfg.wait_ns
     let local = btrace.probe_io.ProbeIo.source_ip()
     loop {
@@ -334,7 +362,7 @@ priv fn wait_match(cfg: btrace.model.Config, dest: btrace.model.Ip, udp: btrace.
                 continue
             }
             if btrace.tcp.match_reply(parsed, tcp, seq) {
-                break btrace.model.ProbeResult { probe_idx: id.to_u64(), replied: true, addr: parsed.src, rtt_ns: got.rtt_ns, kind: .Destination, code: 0 }
+                break replied_probe(id, parsed.src, got.rtt_ns, .Destination, 0, move [], move btrace.nat.NatHit { detected: false, detail: "" })
             }
         }
         let incoming = parse_reply(got, dest) catch {
@@ -344,7 +372,7 @@ priv fn wait_match(cfg: btrace.model.Config, dest: btrace.model.Ip, udp: btrace.
         }
         if cfg.proto is .Icmp && btrace.icmp.match_echo_reply(incoming, icmp, id) {
             let addr = if btrace.model.is_unspecified(incoming.src) { dest } else { incoming.src }
-            break btrace.model.ProbeResult { probe_idx: id.to_u64(), replied: true, addr, rtt_ns: got.rtt_ns, kind: .Destination, code: 0 }
+            break replied_probe(id, addr, got.rtt_ns, .Destination, 0, move incoming.mpls.clone(), move btrace.nat.NatHit { detected: false, detail: "" })
         }
         if incoming.quote is .Some(quote) {
             let matched = if cfg.proto is .Udp {
@@ -361,7 +389,8 @@ priv fn wait_match(cfg: btrace.model.Config, dest: btrace.model.Ip, udp: btrace.
                 } else {
                     btrace.model.HopKind.TimeExceeded
                 }
-                break btrace.model.ProbeResult { probe_idx: id.to_u64(), replied: true, addr, rtt_ns: got.rtt_ns, kind, code: incoming.code }
+                let nat = nat_of(quote, cfg, udp, icmp, tcp)
+                break replied_probe(id, addr, got.rtt_ns, kind, incoming.code, move incoming.mpls.clone(), move nat)
             }
         }
         continue
@@ -403,10 +432,11 @@ priv fn add_responder(move responders: Vec<btrace.model.Responder>, hop: btrace.
         if hop.kind is .Destination {
             r.kind = .Destination
         }
+        r = merge_probe_tags(move r, hop)
         responders[idx] = move r
         return responders
     }
-    responders.push(btrace.model.Responder {
+    let fresh = btrace.model.Responder {
         addr: hop.addr,
         kind: hop.kind,
         flows: [flow_id],
@@ -416,8 +446,30 @@ priv fn add_responder(move responders: Vec<btrace.model.Responder>, hop: btrace.
         min_ns: stats.min_ns,
         avg_ns: stats.avg_ns,
         max_ns: stats.max_ns,
-    })
+        mpls: [],
+        nat_detected: false,
+        nat_detail: "",
+        asn: 0,
+    }
+    responders.push(merge_probe_tags(fresh, hop))
     responders
+}
+
+priv fn merge_probe_tags(move r: btrace.model.Responder, hop: btrace.model.Hop) -> btrace.model.Responder {
+    for p in hop.probes {
+        if p.replied {
+            if r.mpls.len() == 0 && p.mpls.len() > 0 {
+                r.mpls = p.mpls.clone()
+            }
+            if p.nat_detected {
+                r.nat_detected = true
+                if r.nat_detail.len() == 0 {
+                    r.nat_detail = p.nat_detail.clone()
+                }
+            }
+        }
+    }
+    r
 }
 
 /// Merge per-flow hops into one row per TTL, keeping every distinct responder.

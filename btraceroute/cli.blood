@@ -2,7 +2,7 @@ namespace btraceroute.cli
 
 /// Parsed `btraceroute` command line.
 @derive(cli.Command)
-@cli.Command(name: "btraceroute", about: "Paris traceroute in Blood: dual-stack IPv4/IPv6, multi-flow ECMP discovery, UDP, ICMP Echo, and TCP SYN, reverse DNS, live graph, text and JSON", version: "0.1.0-alpha.6")
+@cli.Command(name: "btraceroute", about: "Paris traceroute in Blood: dual-stack IPv4/IPv6, multi-flow ECMP discovery, UDP, ICMP Echo, and TCP SYN, reverse DNS, optional ASN, live graph, text and JSON", version: "0.1.0-alpha.7")
 pub struct Args {
     @cli.Command(long: "proto", default: "udp", help: "Probe protocol: udp, icmp, or tcp")
     pub proto: str
@@ -26,6 +26,8 @@ pub struct Args {
     pub ipv6: bool
     @cli.Command(short: "n", long: "no-dns", help: "Skip reverse DNS lookups")
     pub no_dns: bool
+    @cli.Command(long: "asn", help: "Look up origin ASNs with Team Cymru DNS (off by default)")
+    pub asn: bool
     @cli.Command(long: "text", help: "Write the per-hop text table")
     pub text: bool
     @cli.Command(long: "json", help: "Write machine-readable JSON")
@@ -54,7 +56,7 @@ pub struct Args {
 
 /// Parse argv using Blood's versioned CLI helper.
 pub fn parse(args: Vec<str>) -> Args fails { cli.Usage } {
-    cli.parse_versioned<Args>("btraceroute", "0.1.0-alpha.6", args)?
+    cli.parse_versioned<Args>("btraceroute", "0.1.0-alpha.7", args)?
 }
 
 /// Convert CLI args into an engine config.

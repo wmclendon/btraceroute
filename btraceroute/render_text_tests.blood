@@ -53,6 +53,8 @@ test "privilege error formatting names the platform remedy" {
     assert msg.contains("permission denied")
     if std.os.target() is .MacOs {
         assert msg.contains("sudo btraceroute")
+    } else if std.os.target() is .Windows {
+        assert msg.contains("Windows live traceroute is not supported")
     } else {
         assert msg.contains("CAP_NET_RAW")
     }

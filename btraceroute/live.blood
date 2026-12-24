@@ -11,6 +11,7 @@ pub struct ScreenState {
     pub pulse_phase: f64
     pub last: Option<btrace.engine.TraceResult>
     pub snaps: Vec<btrace.engine.TraceResult>
+    pub asn_cache: btraceroute.asn.Cache
 }
 
 priv fn graph_proto_label(result: btrace.engine.TraceResult) -> str {
@@ -104,7 +105,7 @@ priv fn pulse_of(state: ScreenState, clean: bool) -> Option<f64> {
     }
 }
 
-priv fn paint(move state: ScreenState, move result: btrace.engine.TraceResult, clean: bool) -> ScreenState needs { std.sys.Stdio, std.sys.Tty, std.sys.Env, std.os.Libc, btraceroute.rdns.NameSys } {
+priv fn paint(move state: ScreenState, move result: btrace.engine.TraceResult, clean: bool) -> ScreenState needs { std.sys.Stdio, std.sys.Tty, std.sys.Env, std.os.Libc, btraceroute.rdns.NameSys, btraceroute.asn.AsnLookup } {
     if state.aborted {
         if state.started {
             restore_terminal(state.mode)
@@ -119,7 +120,8 @@ priv fn paint(move state: ScreenState, move result: btrace.engine.TraceResult, c
     let width = stdout_width()
     let color = btraceroute.style.color_enabled(state.args)
     let cache = btraceroute.rdns.Cache.new()
-    let filled = btraceroute.render_json.with_dns(move result, mut cache, !state.args.no_dns)
+    let dns_filled = btraceroute.render_json.with_dns(move result, mut cache, !state.args.no_dns)
+    let filled = btraceroute.asn.with_asn(move dns_filled, mut state.asn_cache, state.args.asn)
     let pulse = pulse_of(state, clean)
     if state.mode is .Kitty | .Iterm2 {
         let png = btraceroute.render_pixel.render_png_pulse(filled, state.args.target, mut cache, !state.args.no_dns, pulse)
@@ -152,7 +154,7 @@ priv fn paint(move state: ScreenState, move result: btrace.engine.TraceResult, c
     state
 }
 
-priv fn draw(move state: ScreenState, move result: btrace.engine.TraceResult, watcher: std.sys.SignalWatcher, clean: bool) -> ScreenState needs { std.sys.Stdio, std.sys.Tty, std.sys.Env, std.sys.Signals, std.os.Libc, btraceroute.rdns.NameSys } {
+priv fn draw(move state: ScreenState, move result: btrace.engine.TraceResult, watcher: std.sys.SignalWatcher, clean: bool) -> ScreenState needs { std.sys.Stdio, std.sys.Tty, std.sys.Env, std.sys.Signals, std.os.Libc, btraceroute.rdns.NameSys, btraceroute.asn.AsnLookup } {
     if saw_signal(watcher) {
         state.aborted = true
     }
@@ -184,7 +186,7 @@ pub fn aborted(state: Shared<Mutex<ScreenState>>) -> bool {
 }
 
 /// Live in-place graph redraws driven by engine progress.
-pub layer Screen.Live(state: Shared<Mutex<ScreenState>>, move watcher: std.sys.SignalWatcher): btrace.engine.TraceProgress needs { std.sys.Stdio, std.sys.Tty, std.sys.Env, std.sys.Signals, std.os.Libc, btraceroute.rdns.NameSys } {
+pub layer Screen.Live(state: Shared<Mutex<ScreenState>>, move watcher: std.sys.SignalWatcher): btrace.engine.TraceProgress needs { std.sys.Stdio, std.sys.Tty, std.sys.Env, std.sys.Signals, std.os.Libc, btraceroute.rdns.NameSys, btraceroute.asn.AsnLookup } {
     defer close_watch(move watcher)
     fn hop_done(move result: btrace.engine.TraceResult) {
         Shared.with_mutex(state) { mut screen =>
@@ -224,7 +226,7 @@ pub fn screen_shared(move args: btraceroute.cli.Args, dest: btrace.model.Ip) -> 
     let tty = stdout_is_tty()
     let probe = btraceroute.term_gfx.probe_from_env(args, tty)
     let mode = btraceroute.term_gfx.resolve(probe)
-    Shared.new_mutex(ScreenState { prev_lines: 0, args, dest, started: false, aborted: false, mode, pulse_phase: 0.0, last: .None, snaps: [] })
+    Shared.new_mutex(ScreenState { prev_lines: 0, args, dest, started: false, aborted: false, mode, pulse_phase: 0.0, last: .None, snaps: [], asn_cache: btraceroute.asn.Cache.new() })
 }
 
 /// Copy GIF snapshots recorded during a live trace.
@@ -235,7 +237,7 @@ pub fn take_snaps(state: Shared<Mutex<ScreenState>>) -> Vec<btrace.engine.TraceR
 }
 
 /// Draw a clean completed frame, restore the cursor, and drop live screen state.
-pub fn finish(move state: Shared<Mutex<ScreenState>>) needs { std.sys.Stdio, std.sys.Tty, std.sys.Env, std.os.Libc, btraceroute.rdns.NameSys } {
+pub fn finish(move state: Shared<Mutex<ScreenState>>) needs { std.sys.Stdio, std.sys.Tty, std.sys.Env, std.os.Libc, btraceroute.rdns.NameSys, btraceroute.asn.AsnLookup } {
     Shared.with_mutex(state) { mut screen =>
         if screen.started && !screen.aborted && screen.last is .Some(prev) {
             screen = paint(screen.clone(), prev.clone(), true)

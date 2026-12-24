@@ -1,0 +1,124 @@
+namespace btrace.nat
+
+/// Outcome of comparing a quoted original datagram with the probe we sent.
+@derive(Eq, Show)
+pub struct NatHit {
+    pub detected: bool
+    pub detail: str
+}
+
+priv fn push_reason(mut detail: str, reason: str) {
+    if detail.len() > 0 {
+        detail.push(", ")
+    }
+    detail.push(reason)
+}
+
+/// Compare the quoted inner packet with the probe we sent for this flow.
+pub fn detect(quote: btrace.icmp.Quote, sent_src: btrace.model.Ip, sent_sport: u16, sent_csum: u16, sent_ident: u16, proto: btrace.model.Proto) -> NatHit {
+    let detail = ""
+    if quote.src != sent_src {
+        push_reason(mut detail, "source IP rewritten")
+    }
+    if proto is .Udp | .Tcp && quote.sport != sent_sport {
+        push_reason(mut detail, "source port rewritten")
+    }
+    if proto is .Udp && quote.udp_csum != sent_csum {
+        push_reason(mut detail, "UDP checksum rewritten")
+    }
+    if proto is .Icmp && quote.icmp_ident != sent_ident {
+        push_reason(mut detail, "ICMP identifier rewritten")
+    }
+    if proto is .Icmp && quote.icmp_csum != sent_csum {
+        push_reason(mut detail, "ICMP checksum rewritten")
+    }
+    NatHit { detected: detail.len() > 0, detail }
+}
+
+/// Rewrite the quoted source IPv4 address inside an ICMP Time Exceeded / Unreachable reply.
+pub fn rewrite_quoted_src_v4(move reply: Vec<u8>, new_src: u32) -> Vec<u8> {
+    if reply.len() < 20 + 8 + 20 {
+        return reply
+    }
+    let ip = btrace.packet.decode_ipv4(reply) ?? btrace.packet.Ipv4 { version: 0, ihl: 0, tos: 0, total_len: 0, id: 0, flags_frag: 0, ttl: 0, proto: 0, checksum: 0, src: 0, dst: 0 }
+    if ip.version != 4 {
+        return reply
+    }
+    let icmp_off = btrace.packet.ipv4_header_len(ip)
+    let quote_off = icmp_off + 8
+    if reply.len() < quote_off + 16 {
+        return reply
+    }
+    std.bytes.store_u32_be_slice(mut reply, quote_off + 12, new_src)
+    reseal_icmp_v4(mut reply, icmp_off)
+    reply
+}
+
+/// Rewrite the quoted UDP/TCP source port inside an IPv4 ICMP error reply.
+pub fn rewrite_quoted_sport_v4(move reply: Vec<u8>, new_sport: u16) -> Vec<u8> {
+    if reply.len() < 20 + 8 + 20 + 2 {
+        return reply
+    }
+    let ip = btrace.packet.decode_ipv4(reply) ?? btrace.packet.Ipv4 { version: 0, ihl: 0, tos: 0, total_len: 0, id: 0, flags_frag: 0, ttl: 0, proto: 0, checksum: 0, src: 0, dst: 0 }
+    if ip.version != 4 {
+        return reply
+    }
+    let icmp_off = btrace.packet.ipv4_header_len(ip)
+    let quoted = reply.view_of()[icmp_off + 8..]
+    let qip = btrace.packet.decode_ipv4(quoted) ?? btrace.packet.Ipv4 { version: 0, ihl: 0, tos: 0, total_len: 0, id: 0, flags_frag: 0, ttl: 0, proto: 0, checksum: 0, src: 0, dst: 0 }
+    if qip.version != 4 {
+        return reply
+    }
+    let sport_off = icmp_off + 8 + btrace.packet.ipv4_header_len(qip)
+    if reply.len() < sport_off + 2 {
+        return reply
+    }
+    std.bytes.store_u16_be_slice(mut reply, sport_off, new_sport)
+    reseal_icmp_v4(mut reply, icmp_off)
+    reply
+}
+
+/// Rewrite the quoted source IPv6 address inside an ICMPv6 error reply.
+pub fn rewrite_quoted_src_v6(move reply: Vec<u8>, new_src: btrace.model.Ip, icmp_src: btrace.model.Ip, icmp_dst: btrace.model.Ip) -> Vec<u8> {
+    if reply.len() < 8 + 24 {
+        return reply
+    }
+    let oct = btrace.model.ipv6_bytes(new_src)
+    loop (i: u64 = 0) {
+        if i >= 16 {
+            break
+        }
+        reply[8 + 8 + i] = oct[i]
+        continue(i + 1)
+    }
+    reseal_icmp_v6(mut reply, icmp_src, icmp_dst)
+    reply
+}
+
+/// Rewrite the quoted UDP/TCP source port inside an ICMPv6 error reply.
+pub fn rewrite_quoted_sport_v6(move reply: Vec<u8>, new_sport: u16, icmp_src: btrace.model.Ip, icmp_dst: btrace.model.Ip) -> Vec<u8> {
+    if reply.len() < 8 + 40 + 2 {
+        return reply
+    }
+    std.bytes.store_u16_be_slice(mut reply, 8 + 40, new_sport)
+    reseal_icmp_v6(mut reply, icmp_src, icmp_dst)
+    reply
+}
+
+priv fn reseal_icmp_v4(mut reply: Vec<u8>, icmp_off: u64) {
+    if reply.len() < icmp_off + 4 {
+        return
+    }
+    std.bytes.store_u16_be_slice(mut reply, icmp_off + 2, 0)
+    let csum = btrace.packet.checksum(reply.view_of()[icmp_off..])
+    std.bytes.store_u16_be_slice(mut reply, icmp_off + 2, csum)
+}
+
+priv fn reseal_icmp_v6(mut reply: Vec<u8>, src: btrace.model.Ip, dst: btrace.model.Ip) {
+    if reply.len() < 4 {
+        return
+    }
+    std.bytes.store_u16_be_slice(mut reply, 2, 0)
+    let csum = btrace.packet.icmp6_checksum(src, dst, reply)
+    std.bytes.store_u16_be_slice(mut reply, 2, csum)
+}

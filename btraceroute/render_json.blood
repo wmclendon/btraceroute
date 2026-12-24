@@ -13,6 +13,7 @@ pub struct Document {
     pub hops: Vec<btrace.model.MergedHop>
     pub flows: Vec<btrace.model.FlowTrace>
     pub graph: btrace.graph.PathGraph
+    pub nat_detected: bool
 }
 
 priv fn proto_text(proto: btrace.model.Proto) -> str {
@@ -51,6 +52,7 @@ pub fn render(move result: btrace.engine.TraceResult, target_name: str, mut cach
         hops: filled.hops.clone(),
         flows: filled.flows.clone(),
         graph: filled.graph.clone(),
+        nat_detected: filled.nat_detected,
     }
     let text = std.json.encode_pretty(doc)
     text.push("\n")
