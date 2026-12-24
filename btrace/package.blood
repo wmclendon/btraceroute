@@ -1,0 +1,5 @@
+Package {
+    name: "btrace"
+    version: "0.1.0-alpha.1"
+    ffi: Ffi {}
+}

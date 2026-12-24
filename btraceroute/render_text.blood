@@ -1,0 +1,119 @@
+namespace btraceroute.render_text
+
+/// Reverse-DNS and color choices for the Phase 1 text table.
+@derive(Copy, Eq)
+pub enum View {
+    Plain
+    PlainDns
+    Color
+    ColorDns
+}
+
+priv fn view_dns(view: View) -> bool {
+    view is .PlainDns | .ColorDns
+}
+
+priv fn view_color(view: View) -> bool {
+    view is .Color | .ColorDns
+}
+
+/// Render the Phase 1 per-hop text table.
+pub fn render(trace: btrace.model.Trace, target_name: str, mut cache: btraceroute.rdns.Cache, view: View) -> str needs { btraceroute.rdns.NameSys } {
+    let color = view_color(view)
+    let out = ""
+    out.push(btraceroute.style.paint(color, btraceroute.style.EMBER, "btraceroute"))
+    out.push(" to ")
+    out.push(target_name)
+    out.push(" (")
+    out.push(btrace.model.ipv4_text(trace.target))
+    out.push("), ")
+    out.push(if trace.proto is .Icmp { "ICMP Echo" } else { "UDP" })
+    out.push("\n")
+    out.push(btraceroute.style.paint(color, btraceroute.style.ASH, "hop  host                                      loss    min      avg      max\n"))
+    for hop in trace.hops {
+        out.push(render_hop(hop, mut cache, view))
+    }
+    out
+}
+
+priv fn render_hop(hop: btrace.model.Hop, mut cache: btraceroute.rdns.Cache, view: View) -> str needs { btraceroute.rdns.NameSys } {
+    let color = view_color(view)
+    let stats = btrace.stats.hop_stats(hop)
+    let line = ""
+    let ttl = ""
+    ttl.push_u64(hop.ttl.to_u64())
+    line.push(pad_left(ttl, 3))
+    line.push("  ")
+    if hop.kind is .Silent || stats.recv == 0 {
+        line.push(btraceroute.style.paint(color, btraceroute.style.ASH, pad_right("*", 40)))
+    } else {
+        let ip = btrace.model.ipv4_text(hop.addr)
+        let name = btraceroute.rdns.lookup(mut cache, hop.addr, view_dns(view))
+        let host = if name == ip { ip.clone() } else {
+            let h = name.clone()
+            h.push(" (")
+            h.push(ip)
+            h.push(")")
+            h
+        }
+        line.push(btraceroute.style.paint(color, btraceroute.style.BONE, pad_right(host, 40)))
+    }
+    line.push("  ")
+    let loss = btrace.stats.loss_text(stats.loss_pct)
+    let loss_color = if stats.recv == 0 || stats.loss_pct > 0.0 { btraceroute.style.CRIMSON } else { btraceroute.style.ASH }
+    line.push(btraceroute.style.paint(color, loss_color, pad_left(loss, 6)))
+    line.push("  ")
+    if stats.recv == 0 {
+        line.push(btraceroute.style.paint(color, btraceroute.style.ASH, "     *       *       *"))
+    } else {
+        line.push(btraceroute.style.paint(color, btraceroute.style.SCARLET, pad_left(ms(stats.min_ns), 7)))
+        line.push("  ")
+        line.push(btraceroute.style.paint(color, btraceroute.style.SCARLET, pad_left(ms(stats.avg_ns), 7)))
+        line.push("  ")
+        line.push(btraceroute.style.paint(color, btraceroute.style.SCARLET, pad_left(ms(stats.max_ns), 7)))
+    }
+    if hop.kind is .Destination {
+        line.push("  ")
+        line.push(btraceroute.style.paint(color, btraceroute.style.EMBER, "dest"))
+    } else if hop.kind is .Unreachable {
+        line.push("  ")
+        line.push(btraceroute.style.paint(color, btraceroute.style.CRIMSON, "unreach"))
+    }
+    line.push("\n")
+    line
+}
+
+priv fn ms(ns: u64) -> str {
+    let s = btrace.stats.rtt_ms_text(ns)
+    s.push("ms")
+    s
+}
+
+priv fn pad_left(text: str, width: u64) -> str {
+    let s = ""
+    loop (i: u64 = text.len()) {
+        if i >= width { break }
+        s.push(" ")
+        continue(i + 1)
+    }
+    s.push(text)
+    s
+}
+
+priv fn pad_right(text: str, width: u64) -> str {
+    let s = text.clone()
+    loop (i: u64 = text.len()) {
+        if i >= width { break }
+        s.push(" ")
+        continue(i + 1)
+    }
+    s
+}
+
+/// Privilege error text for stderr, including the platform remedy.
+pub fn privilege_message() -> str {
+    let s = "btraceroute: permission denied opening raw sockets\n"
+    s.push(btrace.sys_sock.privilege_hint())
+    s.push("\n")
+    s
+}

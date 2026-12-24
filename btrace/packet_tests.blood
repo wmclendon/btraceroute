@@ -1,0 +1,103 @@
+namespace btrace.packet
+
+test "RFC 1071 checksum of a classic IPv4 header" {
+    let hdr: Vec<u8> = [
+        0x45, 0x00, 0x00, 0x73, 0x00, 0x00, 0x40, 0x00,
+        0x40, 0x11, 0x00, 0x00, 0xc0, 0xa8, 0x00, 0x01,
+        0xc0, 0xa8, 0x00, 0xc7,
+    ]
+    assert checksum(hdr) == 0xb861
+}
+
+test "checksum handles odd lengths" {
+    let odd: Vec<u8> = [0x00, 0x01, 0xf2]
+    let even: Vec<u8> = [0x00, 0x01, 0xf2, 0x00]
+    assert checksum(odd) == checksum(even)
+}
+
+test "IPv4 encode then decode round-trips" {
+    let hdr = Ipv4 {
+        version: 4,
+        ihl: 5,
+        tos: 0,
+        total_len: 20,
+        id: 0x1234,
+        flags_frag: 0x4000,
+        ttl: 64,
+        proto: PROTO_UDP,
+        checksum: 0,
+        src: 0xc0a80001,
+        dst: 0x08080808,
+    }
+    let bytes = encode_ipv4(hdr)
+    let got = decode_ipv4(bytes)?
+    assert got.version == 4
+    assert got.ihl == 5
+    assert got.id == 0x1234
+    assert got.ttl == 64
+    assert got.proto == PROTO_UDP
+    assert got.src == 0xc0a80001
+    assert got.dst == 0x08080808
+    assert checksum(bytes) == 0
+}
+
+test "IPv4 decode rejects short and non-IPv4 buffers" {
+    let short: Vec<u8> = [0x45, 0x00]
+    let bad = try decode_ipv4(short)
+    assert bad.is_err()
+    let v6: Vec<u8> = [
+        0x60, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00,
+    ]
+    let bad6 = try decode_ipv4(v6)
+    assert bad6.is_err()
+}
+
+test "Paris UDP probes keep the 5-tuple and checksum across TTL and probe IDs" {
+    let flow = udp_flow(0x0a000001, 0x08080808, 0xc001, 33434)
+    let a = udp_probe(flow, 1, 1, 16)
+    let b = udp_probe(flow, 2, 2, 16)
+    let c = udp_probe(flow, 8, 17, 16)
+    assert udp_flow_invariant(a, b)
+    assert udp_flow_invariant(a, c)
+    let ua = decode_udp(a, IPV4_MIN_HDR)?
+    let ub = decode_udp(b, IPV4_MIN_HDR)?
+    assert ua.checksum == flow.checksum
+    assert ub.checksum == flow.checksum
+    assert ua.checksum != 0
+    let ia = decode_ipv4(a)?
+    let ib = decode_ipv4(b)?
+    assert ia.ttl == 1
+    assert ib.ttl == 2
+    assert ia.id != ib.id
+}
+
+test "Paris ICMP probes keep type, code, ident, and checksum across sequence numbers" {
+    let flow = icmp_flow(0x0a000001, 0x01010101, 0xbeef)
+    let a = icmp_probe(flow, 1, 1, 16)
+    let b = icmp_probe(flow, 4, 9, 16)
+    assert icmp_flow_invariant(a, b)
+    let ia = decode_icmp_echo(a, IPV4_MIN_HDR)?
+    let ib = decode_icmp_echo(b, IPV4_MIN_HDR)?
+    assert ia.checksum == flow.checksum
+    assert ib.checksum == flow.checksum
+    assert ia.seq == 1
+    assert ib.seq == 9
+    assert ia.type_ == 8
+    assert ia.code == 0
+}
+
+test "UDP and ICMP headers decode from encoded probes" {
+    let flow = udp_flow(0x7f000001, 0x7f000001, 40000, 33434)
+    let pkt = udp_probe(flow, 3, 5, 16)
+    let udp = decode_udp(pkt, IPV4_MIN_HDR)?
+    assert udp.src_port == 40000
+    assert udp.dst_port == 33434
+    assert udp.len == 24
+    let iflow = icmp_flow(0x7f000001, 0x7f000001, 7)
+    let ipkt = icmp_probe(iflow, 3, 5, 16)
+    let echo = decode_icmp_echo(ipkt, IPV4_MIN_HDR)?
+    assert echo.ident == 7
+    assert echo.seq == 5
+}

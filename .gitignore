@@ -1,0 +1,11 @@
+.blood/
+/bin/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/btraceroute/btraceroute
+/btrace/btrace

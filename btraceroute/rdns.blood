@@ -1,0 +1,51 @@
+namespace btraceroute.rdns
+
+extern service btraceroute.rdns.NameSys {
+    fn getnameinfo(addr: std.os.SockAddrIn, addrlen: u32, @ptr mut host: [u8], hostlen: u32, @ptr mut serv: [u8], servlen: u32, flags: i32) -> i32 = "getnameinfo";
+}
+
+/// Reverse-DNS cache keyed by dotted IPv4 text.
+pub struct Cache {
+    pub names: Map<str, str>
+}
+
+/// Empty reverse-DNS cache.
+pub fn Cache.new() -> Cache {
+    Cache { names: Map.new() }
+}
+
+/// Look up `addr`, returning the hostname or the dotted IP on failure.
+pub fn lookup(mut cache: Cache, addr: u32, enabled: bool) -> str needs { btraceroute.rdns.NameSys } {
+    let ip = btrace.model.ipv4_text(addr)
+    if !enabled {
+        return ip
+    }
+    if cache.names.get_cloned(ip) is .Some(cached) {
+        return cached
+    }
+    let name = reverse(addr) ?? ip.clone()
+    cache.names.insert(ip.clone(), name.clone())
+    name
+}
+
+priv fn reverse(addr: u32) -> Option<str> needs { btraceroute.rdns.NameSys } {
+    let octets = std.sys.Ipv4Addr.octets(std.sys.Ipv4Addr.from_bits(addr))
+    let net = octets[0].to_u32() | (octets[1].to_u32() << 8) | (octets[2].to_u32() << 16) | (octets[3].to_u32() << 24)
+    let sa = std.os.sockaddr_in(0, net)
+    let host: [u8; 256] = [0; 256]
+    let serv: [u8; 32] = [0; 32]
+    let rc = btraceroute.rdns.NameSys.getnameinfo(sa, 16, mut host, 256, mut serv, 32, btrace.sys_sock.ni_namereqd())
+    if rc != 0 {
+        return .None
+    }
+    let n = loop (i: u64 = 0) {
+        if i >= 256 { break i }
+        if host[i] == 0 { break i }
+        continue(i + 1)
+    }
+    if n == 0 {
+        return .None
+    }
+    let text = std.text.from_utf8_slice(host[0..n]) ?? ""
+    if text.len() == 0 { .None } else { .Some(text) }
+}

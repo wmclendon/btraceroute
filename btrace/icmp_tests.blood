@@ -1,0 +1,49 @@
+namespace btrace.icmp
+
+test "Time Exceeded quote recovers UDP ports, checksum, and IP ID" {
+    let flow = btrace.packet.udp_flow(0x0a000001, 0x08080808, 0xc001, 33434)
+    let probe = btrace.packet.udp_probe(flow, 2, 9, 16)
+    let reply = craft_time_exceeded(0x01020304, probe)
+    let incoming = parse_incoming(reply)?
+    assert incoming.type_ == TIME_EXCEEDED
+    assert incoming.src == 0x01020304
+    let quote = incoming.quote ?? Quote { src: 0, dst: 0, proto: 0, ip_id: 0, ttl: 0, sport: 0, dport: 0, udp_csum: 0, icmp_ident: 0, icmp_seq: 0, icmp_csum: 0 }
+    assert match_udp(quote, flow, 9)
+    assert !match_udp(quote, flow, 8)
+}
+
+test "Destination Unreachable quote matches the original UDP probe" {
+    let flow = btrace.packet.udp_flow(0x0a000001, 0x08080808, 0xc001, 33434)
+    let probe = btrace.packet.udp_probe(flow, 5, 3, 16)
+    let reply = craft_unreach(0x08080808, probe, 3)
+    let incoming = parse_incoming(reply)?
+    assert incoming.type_ == DEST_UNREACH
+    assert incoming.code == 3
+    let quote = incoming.quote ?? Quote { src: 0, dst: 0, proto: 0, ip_id: 0, ttl: 0, sport: 0, dport: 0, udp_csum: 0, icmp_ident: 0, icmp_seq: 0, icmp_csum: 0 }
+    assert match_udp(quote, flow, 3)
+}
+
+test "ICMP Echo Reply matches identifier and sequence" {
+    let flow = btrace.packet.icmp_flow(0x0a000001, 0x01010101, 0x1111)
+    let reply = craft_echo_reply(flow, 4)
+    let incoming = parse_incoming(reply)?
+    assert incoming.type_ == ECHO_REPLY
+    assert match_echo_reply(incoming, flow, 4)
+    assert !match_echo_reply(incoming, flow, 5)
+}
+
+test "ICMP Time Exceeded quote matches Echo identifier, sequence, and checksum" {
+    let flow = btrace.packet.icmp_flow(0x0a000001, 0x01010101, 0x2222)
+    let probe = btrace.packet.icmp_probe(flow, 3, 6, 16)
+    let reply = craft_time_exceeded(0x09090909, probe)
+    let incoming = parse_incoming(reply)?
+    let quote = incoming.quote ?? Quote { src: 0, dst: 0, proto: 0, ip_id: 0, ttl: 0, sport: 0, dport: 0, udp_csum: 0, icmp_ident: 0, icmp_seq: 0, icmp_csum: 0 }
+    assert match_icmp_quote(quote, flow, 6)
+    assert !match_icmp_quote(quote, flow, 7)
+}
+
+test "parse_incoming rejects truncated buffers" {
+    let short: Vec<u8> = [0x45, 0x00, 0x00]
+    let got = try parse_incoming(short)
+    assert got.is_err()
+}

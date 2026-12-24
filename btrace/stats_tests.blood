@@ -1,0 +1,31 @@
+namespace btrace.stats
+
+test "hop stats compute min avg max and loss" {
+    let probes: Vec<btrace.model.ProbeResult> = []
+    probes.push(btrace.model.ProbeResult { probe_idx: 0, replied: true, addr: 1, rtt_ns: 2_000_000, kind: .TimeExceeded, code: 0 })
+    probes.push(btrace.model.ProbeResult { probe_idx: 1, replied: false, addr: 0, rtt_ns: 0, kind: .Silent, code: 0 })
+    probes.push(btrace.model.ProbeResult { probe_idx: 2, replied: true, addr: 1, rtt_ns: 4_000_000, kind: .TimeExceeded, code: 0 })
+    let hop = btrace.model.Hop { ttl: 1, probes, kind: .TimeExceeded, addr: 1 }
+    let s = hop_stats(hop)
+    assert s.sent == 3
+    assert s.recv == 2
+    assert s.min_ns == 2_000_000
+    assert s.max_ns == 4_000_000
+    assert s.avg_ns == 3_000_000
+    assert s.loss_pct > 33.0 && s.loss_pct < 34.0
+}
+
+test "silent hop is 100 percent loss" {
+    let hop = btrace.model.silent_hop(4, 3)
+    let s = hop_stats(hop)
+    assert s.sent == 3
+    assert s.recv == 0
+    assert s.loss_pct == 100.0
+}
+
+test "rtt and loss text formatting" {
+    assert rtt_ms_text(1_234_000) == "1.234"
+    assert rtt_ms_text(50_000) == "0.050"
+    assert loss_text(0.0) == "0.0%"
+    assert loss_text(100.0) == "100.0%"
+}

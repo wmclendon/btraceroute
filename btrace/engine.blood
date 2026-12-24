@@ -1,0 +1,107 @@
+namespace btrace.engine
+
+/// Engine failure wrapping probe I/O.
+@derive(Eq, Show)
+pub enum EngineError {
+    PermissionDenied
+    Io { detail: str }
+}
+
+priv fn from_probe(move err: btrace.probe_io.ProbeError) -> EngineError {
+    match move err {
+        .PermissionDenied => .PermissionDenied,
+        .Io { detail } => .Io { detail },
+    }
+}
+
+priv fn probe_id(ttl: u8, idx: u64, probes: u64) -> u16 {
+    let n = (ttl.to_u64() - 1) * probes + idx + 1
+    n.to_u16()
+}
+
+/// Run a single-flow Paris UDP or ICMP trace.
+pub fn trace(dest: u32, cfg: btrace.model.Config) -> btrace.model.Trace needs { btrace.probe_io.ProbeIo, std.sys.Clock } fails { EngineError } {
+    let src = btrace.probe_io.ProbeIo.source_ip()
+    let udp = btrace.packet.udp_flow(src, dest, cfg.src_port, cfg.dst_port)
+    let icmp = btrace.packet.icmp_flow(src, dest, cfg.ident)
+    loop (ttl: u8 = cfg.first_ttl, hops: Vec<btrace.model.Hop> = [], reached: bool = false) {
+        if ttl > cfg.max_ttl || reached {
+            break btrace.model.Trace { target: dest, proto: cfg.proto, hops, reached }
+        }
+        let hop = trace_hop(dest, cfg, udp, icmp, ttl)?
+        let stop = hop.kind is .Destination || hop.kind is .Unreachable
+        hops.push(move hop)
+        if ttl == 255 {
+            break btrace.model.Trace { target: dest, proto: cfg.proto, hops, reached: stop }
+        }
+        continue(ttl + 1, move hops, stop)
+    }
+}
+
+priv fn trace_hop(dest: u32, cfg: btrace.model.Config, udp: btrace.packet.UdpFlow, icmp: btrace.packet.IcmpFlow, ttl: u8) -> btrace.model.Hop needs { btrace.probe_io.ProbeIo, std.sys.Clock } fails { EngineError } {
+    loop (idx: u64 = 0, probes: Vec<btrace.model.ProbeResult> = [], kind: btrace.model.HopKind = .Silent, addr: u32 = 0) {
+        if idx >= cfg.probes {
+            break btrace.model.Hop { ttl, probes, kind, addr }
+        }
+        let id = probe_id(ttl, idx, cfg.probes)
+        let packet = if cfg.proto is .Udp {
+            btrace.packet.udp_probe(udp, ttl, id, cfg.payload_len)
+        } else {
+            btrace.packet.icmp_probe(icmp, ttl, id, cfg.payload_len)
+        }
+        try { btrace.probe_io.ProbeIo.send_probe(ttl, packet)? } catch {
+            err => fail from_probe(err),
+        }
+        let outcome = wait_match(cfg, udp, icmp, id)?
+        let next_kind = if outcome.replied { outcome.kind } else { kind }
+        let next_addr = if outcome.replied { outcome.addr } else { addr }
+        probes.push(outcome)
+        continue(idx + 1, move probes, next_kind, next_addr)
+    }
+}
+
+priv fn silent_probe(id: u16) -> btrace.model.ProbeResult {
+    btrace.model.ProbeResult { probe_idx: id.to_u64(), replied: false, addr: 0, rtt_ns: 0, kind: .Silent, code: 0 }
+}
+
+priv fn wait_match(cfg: btrace.model.Config, udp: btrace.packet.UdpFlow, icmp: btrace.packet.IcmpFlow, id: u16) -> btrace.model.ProbeResult needs { btrace.probe_io.ProbeIo, std.sys.Clock } fails { EngineError } {
+    let deadline = std.sys.Clock.now() + cfg.wait_ns
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            break silent_probe(id)
+        }
+        let remain = deadline - now
+        let reply = try { btrace.probe_io.ProbeIo.recv_reply(remain)? } catch {
+            err => fail from_probe(err),
+        }
+        if reply is .None {
+            break silent_probe(id)
+        }
+        let got = reply ?? btrace.probe_io.Reply { bytes: [], rtt_ns: 0 }
+        let incoming = btrace.icmp.parse_incoming(got.bytes) catch {
+            btrace.icmp.IcmpError.TooShort | btrace.icmp.IcmpError.NotIpv4 | btrace.icmp.IcmpError.NotIcmp | btrace.icmp.IcmpError.BadQuote => {
+                continue
+            },
+        }
+        if cfg.proto is .Icmp && btrace.icmp.match_echo_reply(incoming, icmp, id) {
+            break btrace.model.ProbeResult { probe_idx: id.to_u64(), replied: true, addr: incoming.src, rtt_ns: got.rtt_ns, kind: .Destination, code: 0 }
+        }
+        if incoming.quote is .Some(quote) {
+            let matched = if cfg.proto is .Udp {
+                btrace.icmp.match_udp(quote, udp, id)
+            } else {
+                btrace.icmp.match_icmp_quote(quote, icmp, id)
+            }
+            if matched {
+                let kind = if incoming.type_ == btrace.icmp.DEST_UNREACH {
+                    if incoming.src == udp.dst || incoming.src == icmp.dst { btrace.model.HopKind.Destination } else { btrace.model.HopKind.Unreachable }
+                } else {
+                    btrace.model.HopKind.TimeExceeded
+                }
+                break btrace.model.ProbeResult { probe_idx: id.to_u64(), replied: true, addr: incoming.src, rtt_ns: got.rtt_ns, kind, code: incoming.code }
+            }
+        }
+        continue
+    }
+}
