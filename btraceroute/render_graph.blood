@@ -32,7 +32,7 @@ priv fn glyphs(ascii: bool) -> Glyphs {
     if ascii {
         Glyphs { h: "-", v: "|", tl: "+", tr: "+", bl: "+", br: "+", tee_r: "+", tee_l: "+", tee_d: "+", tee_u: "+", cross: "+" }
     } else {
-        Glyphs { h: "─", v: "│", tl: "┌", tr: "┐", bl: "└", br: "┘", tee_r: "├", tee_l: "┤", tee_d: "┬", tee_u: "┴", cross: "┼" }
+        Glyphs { h: "─", v: "│", tl: "╭", tr: "╮", bl: "╰", br: "╯", tee_r: "├", tee_l: "┤", tee_d: "┬", tee_u: "┴", cross: "┼" }
     }
 }
 
@@ -75,6 +75,29 @@ priv fn status_of(node: btrace.graph.Node, graph: btrace.graph.PathGraph) -> str
         return "degraded"
     }
     "healthy"
+}
+
+priv fn fill_glyph(node: btrace.graph.Node, ascii: bool) -> str {
+    if node.kind is .Silent || (node.recv == 0 && !(node.kind is .Source)) {
+        return if ascii { "o" } else { "○" }
+    }
+    if node.kind is .Source {
+        return if ascii { "@" } else { "●" }
+    }
+    let loss = node.loss_pct
+    if ascii {
+        if loss <= 0.0 { "O" } else if loss <= 25.0 { "o" } else if loss <= 60.0 { "=" } else if loss < 100.0 { "." } else { "o" }
+    } else if loss <= 0.0 {
+        "●"
+    } else if loss <= 25.0 {
+        "◕"
+    } else if loss <= 60.0 {
+        "◑"
+    } else if loss < 100.0 {
+        "◔"
+    } else {
+        "○"
+    }
 }
 
 priv fn status_color(status: str) -> str {
@@ -162,6 +185,9 @@ priv fn node_line(node: btrace.graph.Node, graph: btrace.graph.PathGraph, mut ca
     }
     line.push(g.v)
     line.push(" ")
+    let gauge = fill_glyph(node, opt.ascii)
+    line.push(btraceroute.style.paint(opt.color, status_color(status), gauge))
+    line.push(" ")
     let host_w = if opt.width < 80 { 22 } else if opt.width < 100 { 36 } else { 48 }
     let host = clip(host_of(node, mut cache, opt.dns), host_w, opt.ascii)
     line.push(btraceroute.style.paint(opt.color, btraceroute.style.BONE, pad_right(host, host_w)))
@@ -239,16 +265,41 @@ priv fn children_of(graph: btrace.graph.PathGraph, id: u64) -> Vec<u64> {
     out
 }
 
+priv fn edge_between(graph: btrace.graph.PathGraph, from: u64, to: u64) -> Option<btrace.graph.Edge> {
+    for e in graph.edges {
+        if e.from == from && e.to == to {
+            return .Some(e.clone())
+        }
+    }
+    .None
+}
+
+priv fn connector_label(graph: btrace.graph.PathGraph, from_ids: Vec<u64>, to_ids: Vec<u64>) -> str {
+    if from_ids.len() == 0 || to_ids.len() == 0 {
+        return ""
+    }
+    if edge_between(graph, from_ids[0], to_ids[0]) is .Some(e) {
+        let s = "  "
+        s.push(btrace.stats.rtt_ms_text(e.delta_ns))
+        s.push("ms · ")
+        s.push(btrace.stats.loss_text(e.loss_pct))
+        s
+    } else {
+        ""
+    }
+}
+
 priv fn connector(graph: btrace.graph.PathGraph, from_ids: Vec<u64>, to_ids: Vec<u64>, opt: Options) -> str {
     let g = glyphs(opt.ascii)
     let line = "   "
     if to_ids.len() <= 1 && from_ids.len() <= 1 {
         line.push(g.v)
+        line.push(connector_label(graph, from_ids, to_ids))
         return line
     }
     if to_ids.len() > 1 {
         line.push(g.tee_d)
-        loop (i: u64 = 0, acc: str = line) {
+        let drawn = loop (i: u64 = 0, acc: str = line) {
             if i >= to_ids.len() {
                 break acc
             }
@@ -261,10 +312,13 @@ priv fn connector(graph: btrace.graph.PathGraph, from_ids: Vec<u64>, to_ids: Vec
             }
             continue(i + 1, move acc)
         }
+        drawn.push(connector_label(graph, from_ids, to_ids))
+        drawn
     } else {
         line.push(g.tee_u)
         line.push(g.h)
         line.push(g.h)
+        line.push(connector_label(graph, from_ids, to_ids))
         line
     }
 }
@@ -352,7 +406,11 @@ pub fn render(graph: btrace.graph.PathGraph, target_name: str, mut cache: btrace
         body.push(btraceroute.style.paint(opt.color, btraceroute.style.BLOOD, "loop"))
         body.push(" detected\n")
     }
-    body.push(btraceroute.style.paint(opt.color, btraceroute.style.ASH, "legend: healthy  degraded  lossy  silent *  loop  dest"))
+    if opt.ascii {
+        body.push(btraceroute.style.paint(opt.color, btraceroute.style.ASH, "legend: O 0%  o 1-25%  = 26-60%  . 61-99%  o 100%  healthy  degraded  lossy  silent *  loop  dest"))
+    } else {
+        body.push(btraceroute.style.paint(opt.color, btraceroute.style.ASH, "legend: ● 0%  ◕ 1-25%  ◑ 26-60%  ◔ 61-99%  ○ 100%  healthy  degraded  lossy  silent *  loop  dest"))
+    }
     if opt.ascii {
         body.push("  ascii")
     }

@@ -1,0 +1,194 @@
+namespace btraceroute.term_gfx
+
+/// Inline graphics transport selected for a run.
+@derive(Copy, Eq, Show)
+pub enum Mode {
+    Auto
+    Kitty
+    Iterm2
+    Unicode
+    Ascii
+    Plain
+}
+
+/// Environment snapshot used by auto-detection tests and the live CLI.
+@derive(Eq)
+pub struct Probe {
+    pub tty: bool
+    pub tmux: bool
+    pub term: str
+    pub term_program: str
+    pub ghostty: bool
+    pub kitty_window: bool
+    pub requested: str
+    pub ascii: bool
+}
+
+priv const CHUNK: u64 = 4096
+
+/// Parse `--graphics` text. Unknown values fall back to auto.
+pub fn parse_mode(text: str) -> Mode {
+    if text == "kitty" {
+        .Kitty
+    } else if text == "iterm2" {
+        .Iterm2
+    } else if text == "unicode" {
+        .Unicode
+    } else if text == "ascii" {
+        .Ascii
+    } else {
+        .Auto
+    }
+}
+
+/// True when `text` is a supported `--graphics` value.
+pub fn valid_mode(text: str) -> bool {
+    text == "auto" || text == "kitty" || text == "iterm2" || text == "unicode" || text == "ascii"
+}
+
+priv fn contains_ci(hay: str, needle: str) -> bool {
+    hay.contains(needle)
+}
+
+priv fn kitty_capable(probe: Probe) -> bool {
+    if probe.term_program == "ghostty" || probe.term_program == "Ghostty" || probe.term_program == "WezTerm" || probe.term_program == "wezterm" {
+        return true
+    }
+    if probe.ghostty || probe.kitty_window {
+        return true
+    }
+    contains_ci(probe.term, "kitty") || contains_ci(probe.term, "ghostty")
+}
+
+/// Resolve the graphics mode for this process.
+pub fn resolve(probe: Probe) -> Mode {
+    if !probe.tty {
+        return .Plain
+    }
+    if probe.ascii || probe.requested == "ascii" {
+        return .Ascii
+    }
+    let requested = parse_mode(probe.requested)
+    if requested is .Kitty {
+        return .Kitty
+    }
+    if requested is .Iterm2 {
+        return .Iterm2
+    }
+    if requested is .Unicode {
+        return .Unicode
+    }
+    if requested is .Ascii {
+        return .Ascii
+    }
+    if probe.tmux {
+        return .Unicode
+    }
+    if kitty_capable(probe) {
+        return .Kitty
+    }
+    if probe.term_program == "iTerm.app" {
+        return .Iterm2
+    }
+    .Unicode
+}
+
+/// Read the live environment into a detection probe.
+pub fn probe_from_env(args: btraceroute.cli.Args, tty: bool) -> Probe needs { std.sys.Env } {
+    let term = std.sys.Env.var("TERM") ?? ""
+    let program = std.sys.Env.var("TERM_PROGRAM") ?? ""
+    let tmux = (std.sys.Env.var("TMUX") ?? "").len() > 0
+    let ghostty = (std.sys.Env.var("GHOSTTY_RESOURCES_DIR") ?? "").len() > 0
+    let kitty_window = (std.sys.Env.var("KITTY_WINDOW_ID") ?? "").len() > 0
+    Probe { tty, tmux, term, term_program: program, ghostty, kitty_window, requested: args.graphics.clone(), ascii: args.ascii }
+}
+
+priv fn slice_str(text: str, start: u64, end: u64) -> str {
+    let a = if start > text.len() { text.len() } else { start }
+    let b = if end > text.len() { text.len() } else { end }
+    text[a..b].clone()
+}
+
+/// Kitty graphics delete for image id 1.
+pub fn kitty_delete() -> str {
+    "\u{1b}_Ga=d,d=i,i=1,q=2\u{1b}\\"
+}
+
+/// Save cursor (DECSC).
+pub fn save_cursor() -> str {
+    "\u{1b}[s"
+}
+
+/// Restore cursor (DECRC).
+pub fn restore_cursor() -> str {
+    "\u{1b}[u"
+}
+
+/// Encode PNG bytes as a chunked Kitty graphics transmission.
+pub fn kitty_transmit(png: Vec<u8>) -> str {
+    let b64 = std.enc.base64_str(png, .Standard)
+    if b64.len() == 0 {
+        return ""
+    }
+    if b64.len() <= CHUNK {
+        let one = "\u{1b}_Ga=T,f=100,i=1,q=2,m=0;"
+        one.push(b64)
+        one.push("\u{1b}\\")
+        return one
+    }
+    let out = ""
+    loop (off: u64 = 0, acc: str = out, first: bool = true) {
+        if off >= b64.len() {
+            break acc
+        }
+        let next = if off + CHUNK < b64.len() { off + CHUNK } else { b64.len() }
+        let last = next >= b64.len()
+        let chunk = slice_str(b64, off, next)
+        if first {
+            acc.push("\u{1b}_Ga=T,f=100,i=1,q=2,m=1;")
+        } else if last {
+            acc.push("\u{1b}_Gm=0;")
+        } else {
+            acc.push("\u{1b}_Gm=1;")
+        }
+        acc.push(chunk)
+        acc.push("\u{1b}\\")
+        continue(next, move acc, false)
+    }
+}
+
+/// Encode PNG bytes as an iTerm2 inline image.
+pub fn iterm2_transmit(png: Vec<u8>) -> str {
+    let b64 = std.enc.base64_str(png, .Standard)
+    let out = "\u{1b}]1337;File=inline=1;preserveAspectRatio=1;size="
+    out.push_u64(png.len())
+    out.push(":")
+    out.push(b64)
+    out.push("\u{07}")
+    out
+}
+
+/// Frame a live Kitty redraw: restore, delete the previous image, transmit, keep cursor parked.
+pub fn kitty_redraw(png: Vec<u8>, first: bool) -> str {
+    let out = ""
+    if first {
+        out.push(save_cursor())
+    } else {
+        out.push(restore_cursor())
+        out.push(kitty_delete())
+    }
+    out.push(kitty_transmit(png))
+    out
+}
+
+/// Frame a live iTerm2 redraw.
+pub fn iterm2_redraw(png: Vec<u8>, first: bool) -> str {
+    let out = ""
+    if first {
+        out.push(save_cursor())
+    } else {
+        out.push(restore_cursor())
+    }
+    out.push(iterm2_transmit(png))
+    out
+}

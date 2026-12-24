@@ -1,0 +1,57 @@
+namespace btraceroute.term_gfx
+
+priv fn probe(tty: bool, tmux: bool, term: str, program: str, ghostty: bool, kitty_window: bool, requested: str, ascii: bool) -> Probe {
+    Probe { tty, tmux, term: term.clone(), term_program: program.clone(), ghostty, kitty_window, requested: requested.clone(), ascii }
+}
+
+test "Kitty chunked base64 uses 4096-byte frames and m=1/m=0" {
+    let png = loop (i: u64 = 0, acc: Vec<u8> = []) {
+        if i >= 4000 {
+            break acc
+        }
+        acc.push((i % 251).to_u8())
+        continue(i + 1, move acc)
+    }
+    let framed = kitty_transmit(png)
+    assert framed.contains("\u{1b}_Ga=T,f=100,i=1,q=2,m=1;")
+    assert framed.contains("\u{1b}_Gm=0;")
+    assert framed.contains("\u{1b}\\")
+    let small: Vec<u8> = [0x89, 'P', 'N', 'G']
+    let one = kitty_transmit(small)
+    assert one.contains("m=0;")
+    assert !one.contains("m=1;")
+}
+
+test "Kitty delete sequence targets image id 1" {
+    let del = kitty_delete()
+    assert del.contains("a=d")
+    assert del.contains("d=i")
+    assert del.contains("i=1")
+    assert del.contains("q=2")
+}
+
+test "iTerm2 framing wraps base64 with size and BEL" {
+    let png: Vec<u8> = [0x89, 'P', 'N', 'G', 1, 2, 3]
+    let framed = iterm2_transmit(png)
+    assert framed.starts_with("\u{1b}]1337;File=inline=1;preserveAspectRatio=1;size=")
+    assert framed.contains("size=7:")
+    assert framed.ends_with("\u{07}")
+}
+
+test "auto-detect selects Kitty for Ghostty, WezTerm, and kitty TERM" {
+    assert resolve(probe(true, false, "xterm-ghostty", "ghostty", false, false, "auto", false)) is .Kitty
+    assert resolve(probe(true, false, "xterm-256color", "WezTerm", false, false, "auto", false)) is .Kitty
+    assert resolve(probe(true, false, "xterm-256color", "", true, false, "auto", false)) is .Kitty
+    assert resolve(probe(true, false, "xterm-256color", "", false, true, "auto", false)) is .Kitty
+    assert resolve(probe(true, false, "xterm-kitty", "", false, false, "auto", false)) is .Kitty
+}
+
+test "auto-detect selects iTerm2, Unicode fallbacks, and plain non-TTY" {
+    assert resolve(probe(true, false, "xterm-256color", "iTerm.app", false, false, "auto", false)) is .Iterm2
+    assert resolve(probe(true, false, "xterm-256color", "Apple_Terminal", false, false, "auto", false)) is .Unicode
+    assert resolve(probe(true, true, "xterm-ghostty", "ghostty", true, false, "auto", false)) is .Unicode
+    assert resolve(probe(true, true, "xterm-ghostty", "ghostty", true, false, "kitty", false)) is .Kitty
+    assert resolve(probe(false, false, "xterm-ghostty", "ghostty", true, false, "auto", false)) is .Plain
+    assert resolve(probe(true, false, "xterm-256color", "Apple_Terminal", false, false, "ascii", false)) is .Ascii
+    assert resolve(probe(true, false, "xterm-256color", "ghostty", false, false, "auto", true)) is .Ascii
+}

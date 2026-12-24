@@ -1,6 +1,6 @@
 Package {
     name: "btraceroute"
-    version: "0.1.0-alpha.3"
+    version: "0.1.0-alpha.4"
     entry: "btraceroute.main"
     deps: [
         Dep { name: "btrace", source: .Path { path: "../btrace" }, allow_ffi: true }

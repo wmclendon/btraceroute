@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.0-alpha.4 — 2026-12-24
+
+Inline blood-drop visualization for Ghostty, Kitty, WezTerm, and iTerm2, with a rich Unicode fallback.
+
+- Pure-Blood RGBA renderer draws anti-aliased teardrop nodes whose fill height is `1 - loss`, curved latency/loss arteries, hop cards, and a dark Blood-motif palette.
+- `--graphics auto|kitty|iterm2|unicode|ascii` selects the live transport. Auto mode uses Kitty graphics on Ghostty, Kitty, and WezTerm, iTerm2 inline images on `iTerm.app`, and Unicode elsewhere. `tmux` stays on Unicode unless `--graphics kitty` is passed.
+- Live Kitty redraws save the cursor, delete image id 1, and transmit the updated PNG in 4096-byte base64 chunks so Ghostty can refresh in place.
+- `--snapshot FILE.png` writes the rendered graph from any mode, including non-TTY runs.
+- Unicode fallback adds fill-level gauges (`● ◕ ◑ ◔ ○`), rounded connectors, and explicit latency and loss on edges. `--ascii` and terminals narrower than 80 columns stay readable.
+- `--text` / `--plain` keep the classic hop table. Non-TTY stdout still falls back to text unless `--json` is passed.
+- Rootless tests cover drop fill levels, PNG headers, Kitty/iTerm2 framing, terminal auto-detection, and Unicode snapshots for IPv4 and IPv6 ECMP.
+
 ## 0.1.0-alpha.3 — 2026-12-24
 
 Phase 3 dual-stack IPv6 support and the live-updating Blood-motif terminal graph.
