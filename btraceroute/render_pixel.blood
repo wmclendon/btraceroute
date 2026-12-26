@@ -642,11 +642,27 @@ priv fn family_text(ip: btrace.model.Ip) -> str {
     if btrace.model.is_v6(ip) { "IPv6" } else { "IPv4" }
 }
 
-/// Layout metrics for a graph: canvas size grows with ECMP width and hop count.
-pub fn canvas_size(graph: btrace.graph.PathGraph) -> (u64, u64) {
+/// Pixel layout used by snapshot, GIF, SVG, and live graph renders.
+pub struct Layout {
+    pub pad: u64
+    pub header_h: u64
+    pub legend_h: u64
+    pub layer_h: u64
+    pub lane: u64
+    pub min_w: u64
+    pub card_h: f64
+    pub min_card: f64
+    pub max_card: f64
+}
+
+/// Full-size layout for snapshots, SVG, and GIF export.
+pub fn Layout.snapshot() -> Layout {
+    Layout { pad: PAD, header_h: HEADER_H, legend_h: LEGEND_H, layer_h: LAYER_H, lane: 360, min_w: 720, card_h: 64.0, min_card: 220.0, max_card: 340.0 }
+}
+
+priv fn widest_layer(graph: btrace.graph.PathGraph) -> u64 {
     let last = max_ttl(graph)
-    let layers = last.to_u64() + 1
-    let widest = loop (ttl: u8 = 0, best: u64 = 1) {
+    loop (ttl: u8 = 0, best: u64 = 1) {
         if ttl > last {
             break best
         }
@@ -657,10 +673,84 @@ pub fn canvas_size(graph: btrace.graph.PathGraph) -> (u64, u64) {
         }
         continue(ttl + 1, next)
     }
+}
+
+/// Compact live layout that shrinks lanes so ECMP graphs fit `max_w` pixels.
+pub fn Layout.live(graph: btrace.graph.PathGraph, max_w: u64, max_h: u64) -> Layout {
+    let widest = widest_layer(graph)
+    let pad = 16
+    let usable = if max_w > pad * 2 + 80 { max_w - pad * 2 } else { 80 }
+    let fitted = if widest == 0 { usable } else { usable / widest }
+    let lane = if fitted < 56 { 56 } else if fitted > 260 { 260 } else { fitted }
+    let layers = max_ttl(graph).to_u64() + 1
+    let chrome = 44 + 52 + 12
+    let room = if max_h > chrome + 48 { max_h - chrome } else { 48 }
+    let fitted_h = if layers == 0 { 72 } else { room / layers }
+    let layer_h = if fitted_h < 56 { 56 } else if fitted_h > 88 { 88 } else { fitted_h }
+    Layout { pad, header_h: 44, legend_h: 52, layer_h, lane, min_w: if max_w < 320 { 320 } else { max_w }, card_h: 48.0, min_card: 48.0, max_card: 240.0 }
+}
+
+/// Layout metrics for a graph: canvas size grows with ECMP width and hop count.
+pub fn canvas_size(graph: btrace.graph.PathGraph) -> (u64, u64) {
+    let last = max_ttl(graph)
+    let layers = last.to_u64() + 1
+    let widest = widest_layer(graph)
     let lane = 360
     let w = PAD * 2 + widest * lane
     let h = HEADER_H + layers * LAYER_H + LEGEND_H + 16
     (if w < 720 { 720 } else { w }, h)
+}
+
+priv const LIVE_MIN_LANE: u64 = 210
+
+priv fn live_nodes_per_row(n: u64, canvas_w: u64, layout: Layout) -> u64 {
+    if n == 0 {
+        return 1
+    }
+    let usable = if canvas_w > layout.pad * 2 { canvas_w - layout.pad * 2 } else { canvas_w }
+    let fit = if usable < LIVE_MIN_LANE { 1 } else { usable / LIVE_MIN_LANE }
+    if n < fit { n } else { fit }
+}
+
+priv fn live_layer_rows(n: u64, canvas_w: u64, layout: Layout) -> u64 {
+    let per = live_nodes_per_row(n, canvas_w, layout)
+    if n == 0 { 1 } else { (n + per - 1) / per }
+}
+
+priv fn live_layer_top(graph: btrace.graph.PathGraph, ttl: u8, canvas_w: u64, layout: Layout) -> u64 {
+    loop (t: u8 = 0, y: u64 = layout.header_h + 20) {
+        if t >= ttl {
+            break y
+        }
+        let n = layer_nodes(graph, t).len()
+        let rows = if n == 0 { 0 } else { live_layer_rows(n, canvas_w, layout) }
+        if t == 255 {
+            break y
+        }
+        continue(t + 1, y + rows * layout.layer_h)
+    }
+}
+
+/// Canvas size for `graph` under `layout`.
+pub fn canvas_size_with(graph: btrace.graph.PathGraph, layout: Layout) -> (u64, u64) {
+    let last = max_ttl(graph)
+    let widest = widest_layer(graph)
+    let raw_w = layout.pad * 2 + widest * layout.lane
+    let w = if raw_w < layout.min_w { layout.min_w } else { raw_w }
+    let rows = loop (ttl: u8 = 0, acc: u64 = 0) {
+        if ttl > last {
+            break acc
+        }
+        let n = layer_nodes(graph, ttl).len()
+        let add = if n == 0 { 0 } else { live_layer_rows(n, w, layout) }
+        if ttl == 255 {
+            break acc + add
+        }
+        continue(ttl + 1, acc + add)
+    }
+    let layers = if rows == 0 { last.to_u64() + 1 } else { rows }
+    let h = layout.header_h + layers * layout.layer_h + layout.legend_h + 16
+    (w, h)
 }
 
 /// Place every graph node onto the shared DAG lanes.
@@ -708,9 +798,67 @@ pub fn place_nodes(graph: btrace.graph.PathGraph, canvas_w: u64) -> Vec<Placed> 
     }
 }
 
+/// Place nodes using `layout` metrics.
+pub fn place_nodes_with(graph: btrace.graph.PathGraph, canvas_w: u64, layout: Layout) -> Vec<Placed> {
+    let last = max_ttl(graph)
+    let placed: Vec<Placed> = []
+    loop (ttl: u8 = 0, acc: Vec<Placed> = placed) {
+        if ttl > last {
+            break acc
+        }
+        let ids = layer_nodes(graph, ttl)
+        if ids.len() == 0 {
+            if ttl == 255 { break acc }
+            continue(ttl + 1, move acc)
+        }
+        let n = ids.len()
+        let usable = if canvas_w > layout.pad * 2 { canvas_w - layout.pad * 2 } else { canvas_w }
+        let per = live_nodes_per_row(n, canvas_w, layout)
+        let lane = if per == 0 { usable } else { usable / per }
+        let y0 = live_layer_top(graph, ttl, canvas_w, layout)
+        let row = loop (i: u64 = 0, row_acc: Vec<Placed> = acc) {
+            if i >= n {
+                break row_acc
+            }
+            let col = i % per
+            let wrap = i / per
+            let y = y0 + wrap * layout.layer_h
+            let lane_x = layout.pad + col * lane
+            let drop_x = (lane_x + 18).to_f64()
+            let drop_y = (y + 18).to_f64()
+            let card_x = (lane_x + 42).to_f64()
+            let card_y = y.to_f64()
+            let room = if lane > 52 { lane - 52 } else if lane > 10 { lane - 10 } else { 32 }
+            let max_card = room.to_f64()
+            let fitted_card = if max_card > layout.max_card { layout.max_card } else { max_card }
+            let mut_w = if fitted_card < layout.min_card && layout.min_card <= max_card { layout.min_card } else { fitted_card }
+            let limit = if canvas_w > 8 { (canvas_w - 8).to_f64() } else { canvas_w.to_f64() }
+            let card_w = if card_x + mut_w > limit && limit > card_x { limit - card_x } else { mut_w }
+            row_acc.push(Placed {
+                id: ids[i],
+                drop_x,
+                drop_y,
+                card_x,
+                card_y,
+                card_w,
+                card_h: layout.card_h,
+            })
+            continue(i + 1, move row_acc)
+        }
+        if ttl == 255 {
+            break row
+        }
+        continue(ttl + 1, move row)
+    }
+}
+
 priv fn draw_header(mut c: Canvas, target: str, result: btrace.engine.TraceResult) {
-    fill_rect(mut c, 0, 0, c.w.to_i64(), HEADER_H.to_i64(), card())
-    fill_rect(mut c, 0, HEADER_H.to_i64() - 1, c.w.to_i64(), 1, card_border())
+    draw_header_h(mut c, target, result, HEADER_H)
+}
+
+priv fn draw_header_h(mut c: Canvas, target: str, result: btrace.engine.TraceResult, header_h: u64) {
+    fill_rect(mut c, 0, 0, c.w.to_i64(), header_h.to_i64(), card())
+    fill_rect(mut c, 0, header_h.to_i64() - 1, c.w.to_i64(), 1, card_border())
     let title = "btraceroute "
     title.push(target)
     title.push("  ·  ")
@@ -724,9 +872,17 @@ priv fn draw_header(mut c: Canvas, target: str, result: btrace.engine.TraceResul
 }
 
 priv fn draw_legend(mut c: Canvas) {
-    let y = c.h - LEGEND_H
-    fill_rect(mut c, 0, y.to_i64(), c.w.to_i64(), LEGEND_H.to_i64(), card())
+    draw_legend_h(mut c, LEGEND_H, false)
+}
+
+priv fn draw_legend_h(mut c: Canvas, legend_h: u64, compact: bool) {
+    let y = c.h - legend_h
+    fill_rect(mut c, 0, y.to_i64(), c.w.to_i64(), legend_h.to_i64(), card())
     fill_rect(mut c, 0, y.to_i64(), c.w.to_i64(), 1, card_border())
+    if compact {
+        draw_text(mut c, "q quit   arrows/hjkl scroll   0%  50%  100%  silent", 16, (y + 10).to_i64(), ash(), 1)
+        return
+    }
     draw_drop(mut c, 36.0, (y + 38).to_f64(), 0.0, false, false, false, false)
     draw_text(mut c, "0% loss", 58, (y + 30).to_i64(), ash(), 1)
     draw_drop(mut c, 150.0, (y + 38).to_f64(), 50.0, false, false, false, false)
@@ -779,7 +935,6 @@ pub fn render_canvas_pulse(result: btrace.engine.TraceResult, target_name: str, 
     let canvas = Canvas.filled(size.0, size.1, surface())
     let placed = place_nodes(graph, canvas.w)
     draw_header(mut canvas, target_name, result)
-    // Arteries first so node cards sit above the curves.
     loop (i: u64 = 0) {
         if i >= graph.edges.len() {
             break
@@ -847,6 +1002,166 @@ pub fn render_canvas_pulse(result: btrace.engine.TraceResult, target_name: str, 
         continue(i + 1)
     }
     draw_legend(mut canvas)
+    canvas
+}
+
+/// Live canvas fitted toward `max_w`×`max_h` pixels, then cropped to that viewport.
+pub fn render_canvas_live(result: btrace.engine.TraceResult, target_name: str, mut cache: btraceroute.rdns.Cache, dns: bool, pulse_phase: Option<f64>, max_w: u64, max_h: u64, scroll_x: u64, scroll_y: u64) -> Canvas needs { btraceroute.rdns.NameSys } {
+    let layout = Layout.live(result.graph, max_w, max_h)
+    let full = render_canvas_layout(result, target_name, mut cache, dns, pulse_phase, layout, true)
+    let fitted = if max_w > 0 && full.w > max_w { scale_to_width(move full, max_w) } else { full }
+    let view = crop_view(fitted, max_w, max_h, scroll_x, scroll_y)
+    if view.h >= 28 {
+        draw_legend_h(mut view, 28, true)
+    }
+    view
+}
+
+priv fn scale_to_width(move src: Canvas, max_w: u64) -> Canvas {
+    if max_w == 0 || src.w <= max_w {
+        return src
+    }
+    let dst_h = if src.w == 0 { src.h } else { src.h * max_w / src.w }
+    let h = if dst_h == 0 { 1 } else { dst_h }
+    let canvas = Canvas.filled(max_w, h, surface())
+    loop (y: u64 = 0) {
+        if y >= h {
+            break
+        }
+        let sy = y * src.h / h
+        loop (x: u64 = 0) {
+            if x >= max_w {
+                break
+            }
+            let sx = x * src.w / max_w
+            let di = (y * max_w + x) * 4
+            let si = (sy * src.w + sx) * 4
+            canvas.pixels[di] = src.pixels[si]
+            canvas.pixels[di + 1] = src.pixels[si + 1]
+            canvas.pixels[di + 2] = src.pixels[si + 2]
+            canvas.pixels[di + 3] = src.pixels[si + 3]
+            continue(x + 1)
+        }
+        continue(y + 1)
+    }
+    canvas
+}
+
+priv fn render_canvas_layout(result: btrace.engine.TraceResult, target_name: str, mut cache: btraceroute.rdns.Cache, dns: bool, pulse_phase: Option<f64>, layout: Layout, compact: bool) -> Canvas needs { btraceroute.rdns.NameSys } {
+    let graph = result.graph.clone()
+    let size = canvas_size_with(graph, layout)
+    let canvas = Canvas.filled(size.0, size.1, surface())
+    let placed = place_nodes_with(graph, canvas.w, layout)
+    draw_header_h(mut canvas, target_name, result, layout.header_h)
+    // Arteries first so node cards sit above the curves.
+    loop (i: u64 = 0) {
+        if i >= graph.edges.len() {
+            break
+        }
+        let e = graph.edges[i].clone()
+        if find_placed(placed, e.from) is .Some(a) && find_placed(placed, e.to) is .Some(b) {
+            let col = edge_color(e.loss_pct, e.flows.len())
+            let thick = if e.flows.len() > 1 { 1.85 } else { 1.55 }
+            draw_edge(mut canvas, a.drop_x, a.drop_y + 22.0, b.drop_x, b.drop_y - 22.0, col, thick)
+            if pulse_phase is .Some(phase) {
+                draw_pulse(mut canvas, a.drop_x, a.drop_y + 22.0, b.drop_x, b.drop_y - 22.0, phase, e.loss_pct)
+            }
+        }
+        continue(i + 1)
+    }
+    loop (i: u64 = 0) {
+        if i >= graph.edges.len() {
+            break
+        }
+        let e = graph.edges[i].clone()
+        if find_placed(placed, e.from) is .Some(a) && find_placed(placed, e.to) is .Some(b) {
+            let mx = (a.drop_x + b.drop_x) * 0.5
+            let my = (a.drop_y + b.drop_y) * 0.5
+            let shift = if a.drop_x == b.drop_x {
+                36.0
+            } else if b.drop_x > a.drop_x {
+                22.0
+            } else {
+                0.0 - 22.0
+            }
+            let label = badge_label(e)
+            draw_badge(mut canvas, mx + shift, my, label, if e.loss_pct > 0.0 { ember() } else { bone() })
+        }
+        continue(i + 1)
+    }
+    loop (i: u64 = 0) {
+        if i >= placed.len() {
+            break
+        }
+        let p = placed[i]
+        let node = graph.nodes[p.id].clone()
+        fill_round_rect(mut canvas, p.card_x, p.card_y, p.card_w, p.card_h, 10.0, card(), card_border())
+        let silent = node.kind is .Silent || (node.recv == 0 && !(node.kind is .Source))
+        draw_drop(mut canvas, p.drop_x, p.drop_y, loss_of(node), node.kind is .Destination, node.kind is .Source, is_loop(node, graph), silent)
+        let badge = if node.kind is .Source { "00" } else { hop_badge(min_ttl(node)) }
+        let title_y: u64 = if compact { 6 } else { 8 }
+        let sub_y: u64 = if compact { 26 } else { 36 }
+        draw_text(mut canvas, badge, (p.card_x + 10.0).to_i64(), (p.card_y + title_y.to_f64()).to_i64(), ember(), 1)
+        let max_chars = if p.card_w > 40.0 { ((p.card_w - 36.0) / 8.0).to_u64() } else { 8 }
+        let primary = ellipsize(host_primary(node, mut cache, dns), max_chars)
+        draw_text(mut canvas, primary, (p.card_x + 34.0).to_i64(), (p.card_y + title_y.to_f64()).to_i64(), bone(), 1)
+        let secondary = host_secondary(node, primary)
+        let budget = max_chars + 2
+        let sub = ellipsize(node_subline(node, secondary), budget)
+        draw_text(mut canvas, sub, (p.card_x + 10.0).to_i64(), (p.card_y + sub_y.to_f64()).to_i64(), ash(), 1)
+        let extra = btrace.graph.node_tags(node)
+        if extra.len() > 0 {
+            let used = std.text.char_count(sub)
+            if budget > used + 2 {
+                let tagged = "  "
+                tagged.push(extra)
+                let shown = ellipsize(tagged, budget - used)
+                let x = p.card_x + 10.0 + used.to_f64() * 8.0
+                draw_text(mut canvas, shown, x.to_i64(), (p.card_y + sub_y.to_f64()).to_i64(), tag_color(node), 1)
+            }
+        }
+        continue(i + 1)
+    }
+    if !compact {
+        draw_legend_h(mut canvas, layout.legend_h, compact)
+    }
+    canvas
+}
+
+/// Crop or pad `src` to a `max_w`×`max_h` live viewport starting at `scroll_x`,`scroll_y`.
+pub fn crop_view(src: Canvas, max_w: u64, max_h: u64, scroll_x: u64, scroll_y: u64) -> Canvas {
+    let w = if max_w == 0 { src.w } else { max_w }
+    let h = if max_h == 0 { src.h } else { max_h }
+    let max_scroll_x = if src.w > w { src.w - w } else { 0 }
+    let max_scroll_y = if src.h > h { src.h - h } else { 0 }
+    let x0 = if scroll_x > max_scroll_x { max_scroll_x } else { scroll_x }
+    let y0 = if scroll_y > max_scroll_y { max_scroll_y } else { scroll_y }
+    let canvas = Canvas.filled(w, h, surface())
+    loop (y: u64 = 0) {
+        if y >= h {
+            break
+        }
+        let sy = y0 + y
+        if sy >= src.h {
+            break
+        }
+        loop (x: u64 = 0) {
+            if x >= w {
+                break
+            }
+            let sx = x0 + x
+            if sx < src.w {
+                let di = (y * w + x) * 4
+                let si = (sy * src.w + sx) * 4
+                canvas.pixels[di] = src.pixels[si]
+                canvas.pixels[di + 1] = src.pixels[si + 1]
+                canvas.pixels[di + 2] = src.pixels[si + 2]
+                canvas.pixels[di + 3] = src.pixels[si + 3]
+            }
+            continue(x + 1)
+        }
+        continue(y + 1)
+    }
     canvas
 }
 
@@ -936,6 +1251,11 @@ pub fn render_png(result: btrace.engine.TraceResult, target_name: str, mut cache
 /// Render the path graph as PNG bytes with an optional artery pulse.
 pub fn render_png_pulse(result: btrace.engine.TraceResult, target_name: str, mut cache: btraceroute.rdns.Cache, dns: bool, pulse_phase: Option<f64>) -> Vec<u8> needs { btraceroute.rdns.NameSys } {
     canvas_png(render_canvas_pulse(result, target_name, mut cache, dns, pulse_phase))
+}
+
+/// Render a live PNG fitted to the terminal viewport.
+pub fn render_png_live(result: btrace.engine.TraceResult, target_name: str, mut cache: btraceroute.rdns.Cache, dns: bool, pulse_phase: Option<f64>, max_w: u64, max_h: u64, scroll_x: u64, scroll_y: u64) -> Vec<u8> needs { btraceroute.rdns.NameSys } {
+    canvas_png(render_canvas_live(result, target_name, mut cache, dns, pulse_phase, max_w, max_h, scroll_x, scroll_y))
 }
 
 priv fn blit_canvas(mut dst: Canvas, src: Canvas) {

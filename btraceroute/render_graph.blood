@@ -9,11 +9,14 @@ pub struct Options {
     pub dns: bool
     pub proto_label: str = ""
     pub pulse_phase: Option<f64> = .None
+    pub height: u64 = 0
+    pub scroll: u64 = 0
+    pub footer: str = ""
 }
 
 /// Default graph options for an 80-column Unicode terminal.
 pub fn Options.default() -> Options {
-    Options { ascii: false, color: false, width: 80, dns: false, proto_label: "", pulse_phase: .None }
+    Options { ascii: false, color: false, width: 80, dns: false, proto_label: "", pulse_phase: .None, height: 0, scroll: 0, footer: "" }
 }
 
 priv struct Glyphs {
@@ -464,7 +467,95 @@ pub fn render(graph: btrace.graph.PathGraph, target_name: str, mut cache: btrace
         body.push("  narrow")
     }
     body.push("\n")
-    body
+    if opt.footer.len() > 0 {
+        body.push(btraceroute.style.paint(opt.color, btraceroute.style.ASH, opt.footer))
+        body.push("\n")
+    }
+    let framed = if opt.height > 0 && opt.width > 0 { clip_width(body, opt.width) } else { body }
+    viewport(framed, opt.height, opt.scroll)
+}
+
+priv fn clip_cols(text: str, width: u64) -> str {
+    if width == 0 {
+        return text.clone()
+    }
+    loop (i: u64 = 0, vis: u64 = 0, acc: str = "") {
+        if i >= text.len() {
+            break acc
+        }
+        if text.byte(i) == 27 {
+            let start = i
+            let next = loop (j: u64 = i + 1) {
+                if j >= text.len() {
+                    break text.len()
+                }
+                let b = text.byte(j)
+                if (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') {
+                    break j + 1
+                }
+                continue(j + 1)
+            }
+            acc.push(text[start..next].clone())
+            continue(next, vis, move acc)
+        }
+        if vis >= width {
+            break acc
+        }
+        let pair = btraceroute.font.next_code(text, i)
+        acc.push(text[i..pair.1].clone())
+        continue(pair.1, vis + 1, move acc)
+    }
+}
+
+/// Clip every line of `frame` to `width` visible columns, keeping ANSI escapes.
+pub fn clip_width(frame: str, width: u64) -> str {
+    let lines = split_lines(frame)
+    loop (i: u64 = 0, acc: str = "") {
+        if i >= lines.len() {
+            break acc
+        }
+        acc.push(clip_cols(lines[i], width))
+        acc.push("\n")
+        continue(i + 1, move acc)
+    }
+}
+
+priv fn split_lines(text: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    loop (i: u64 = 0, start: u64 = 0, acc: Vec<str> = lines) {
+        if i >= text.len() {
+            if start < text.len() {
+                acc.push(text[start..text.len()].clone())
+            }
+            break acc
+        }
+        if text.byte(i) == '\n' {
+            acc.push(text[start..i].clone())
+            continue(i + 1, i + 1, move acc)
+        }
+        continue(i + 1, start, move acc)
+    }
+}
+
+/// Clip a rendered frame to `height` lines starting at `scroll`.
+pub fn viewport(frame: str, height: u64, scroll: u64) -> str {
+    if height == 0 {
+        return frame.clone()
+    }
+    let lines = split_lines(frame)
+    if lines.len() <= height {
+        return frame.clone()
+    }
+    let max_scroll = lines.len() - height
+    let start = if scroll > max_scroll { max_scroll } else { scroll }
+    loop (i: u64 = 0, acc: str = "") {
+        if i >= height {
+            break acc
+        }
+        acc.push(lines[start + i])
+        acc.push("\n")
+        continue(i + 1, move acc)
+    }
 }
 
 /// Count lines in a rendered frame.

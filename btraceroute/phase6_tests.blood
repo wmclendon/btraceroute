@@ -65,9 +65,6 @@ test "Fake ECMP topology surfaces MPLS, NAT, and --asn across text, JSON, Unicod
         let png = btraceroute.render_pixel.render_png(result, "phase6.test", mut png_cache, false)
         assert png.len() > 8
         assert png[0] == 0x89
-        provide { std.sys.Host } {
-            std.sys.Fs.write("/opt/cursor/artifacts/btraceroute_phase6_mpls_nat_asn.png", png)?
-        }
         let svg_cache = btraceroute.rdns.Cache.new()
         let svg = btraceroute.render_svg.render(result, "phase6.test", mut svg_cache, false)
         assert svg.contains("MPLS 104200")

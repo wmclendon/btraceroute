@@ -38,6 +38,23 @@ test "iTerm2 framing wraps base64 with size and BEL" {
     assert framed.ends_with("\u{07}")
 }
 
+test "Kitty live redraw replaces image id 1 without deleting first" {
+    let png: Vec<u8> = [0x89, 'P', 'N', 'G']
+    let first = kitty_redraw_fit(png, true, 80, 24)
+    let next = kitty_redraw_fit(png, false, 80, 24)
+    assert first.contains("c=80")
+    assert first.contains("r=24")
+    assert !next.contains("a=d")
+    assert next.contains("c=80")
+}
+
+test "iTerm2 live redraw fits the image to terminal cells" {
+    let png: Vec<u8> = [0x89, 'P', 'N', 'G']
+    let framed = iterm2_transmit_fit(png, 100, 30)
+    assert framed.contains("width=100")
+    assert framed.contains("height=30")
+}
+
 test "auto-detect selects Kitty for Ghostty, WezTerm, and kitty TERM" {
     assert resolve(probe(true, false, "xterm-ghostty", "ghostty", false, false, "auto", false)) is .Kitty
     assert resolve(probe(true, false, "xterm-256color", "WezTerm", false, false, "auto", false)) is .Kitty
