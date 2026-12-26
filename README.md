@@ -2,11 +2,11 @@
 
 Paris traceroute in Blood. Dual-stack IPv4 and IPv6, multi-flow ECMP discovery, UDP, ICMP Echo, and TCP SYN probes, a path DAG, and a live Blood-motif visualization. Ghostty, Kitty, and WezTerm get inline PNG blood-drop graphs with a moving artery pulse; older terminals fall back to a rich Unicode graph. `--text` / `--plain` keep the merged hop table, and `--json` writes the same document for both families. `--snapshot` writes PNG or SVG, and `--export-gif` writes a looping blood-drop animation. ICMP Time Exceeded and Destination Unreachable replies decode RFC 4950 MPLS label stacks, and quoted inner packets are compared with the probe that was sent so NAT rewrites can be flagged. `--asn` looks up origin ASNs through Team Cymru DNS.
 
-Pinned toolchain: **Blood 0.0.22**. Supported live hosts: **Linux** and **macOS**. Windows builds compile with a stub that refuses live raw-socket traces; see [Windows](#windows).
+Pinned toolchain: **Blood 0.0.23**. Supported live hosts: **Linux** and **macOS**. Windows builds compile with a stub that refuses live raw-socket traces; see [Windows](#windows).
 
 ## Build
 
-Install Blood `0.0.22`, then from the workspace root:
+Install Blood `0.0.23`, then from the workspace root:
 
 ```sh
 blood test --all-reaching
@@ -48,7 +48,7 @@ If the process cannot open a raw socket, `btraceroute` prints the platform remed
 
 ## Windows
 
-Blood `0.0.22` exposes `std.os.Os.Windows`, `std.os.windows()`, and `std.os.target()`. `btrace/sys_sock.blood` therefore carries Winsock constants (`AF_INET6=23`, `IP_TTL=4`, `IP_HDRINCL=2`, `IPV6_UNICAST_HOPS=4`, `NI_NAMEREQD=4`, `WSAEACCES=10013`).
+Blood `0.0.23` exposes `std.os.Os.Windows`, `std.os.windows()`, and `std.os.target()`. `btrace/sys_sock.blood` therefore carries Winsock constants (`AF_INET6=23`, `IP_TTL=4`, `IP_HDRINCL=2`, `IPV6_UNICAST_HOPS=4`, `NI_NAMEREQD=4`, `WSAEACCES=10013`).
 
 Live traceroute still cannot run on Windows with this toolchain:
 
