@@ -701,14 +701,56 @@ pub fn canvas_size(graph: btrace.graph.PathGraph) -> (u64, u64) {
     (if w < 720 { 720 } else { w }, h)
 }
 
+priv const LIVE_MIN_LANE: u64 = 210
+
+priv fn live_nodes_per_row(n: u64, canvas_w: u64, layout: Layout) -> u64 {
+    if n == 0 {
+        return 1
+    }
+    let usable = if canvas_w > layout.pad * 2 { canvas_w - layout.pad * 2 } else { canvas_w }
+    let fit = if usable < LIVE_MIN_LANE { 1 } else { usable / LIVE_MIN_LANE }
+    if n < fit { n } else { fit }
+}
+
+priv fn live_layer_rows(n: u64, canvas_w: u64, layout: Layout) -> u64 {
+    let per = live_nodes_per_row(n, canvas_w, layout)
+    if n == 0 { 1 } else { (n + per - 1) / per }
+}
+
+priv fn live_layer_top(graph: btrace.graph.PathGraph, ttl: u8, canvas_w: u64, layout: Layout) -> u64 {
+    loop (t: u8 = 0, y: u64 = layout.header_h + 20) {
+        if t >= ttl {
+            break y
+        }
+        let n = layer_nodes(graph, t).len()
+        let rows = if n == 0 { 0 } else { live_layer_rows(n, canvas_w, layout) }
+        if t == 255 {
+            break y
+        }
+        continue(t + 1, y + rows * layout.layer_h)
+    }
+}
+
 /// Canvas size for `graph` under `layout`.
 pub fn canvas_size_with(graph: btrace.graph.PathGraph, layout: Layout) -> (u64, u64) {
     let last = max_ttl(graph)
-    let layers = last.to_u64() + 1
     let widest = widest_layer(graph)
-    let w = layout.pad * 2 + widest * layout.lane
+    let raw_w = layout.pad * 2 + widest * layout.lane
+    let w = if raw_w < layout.min_w { layout.min_w } else { raw_w }
+    let rows = loop (ttl: u8 = 0, acc: u64 = 0) {
+        if ttl > last {
+            break acc
+        }
+        let n = layer_nodes(graph, ttl).len()
+        let add = if n == 0 { 0 } else { live_layer_rows(n, w, layout) }
+        if ttl == 255 {
+            break acc + add
+        }
+        continue(ttl + 1, acc + add)
+    }
+    let layers = if rows == 0 { last.to_u64() + 1 } else { rows }
     let h = layout.header_h + layers * layout.layer_h + layout.legend_h + 16
-    (if w < layout.min_w { layout.min_w } else { w }, h)
+    (w, h)
 }
 
 /// Place every graph node onto the shared DAG lanes.
@@ -771,26 +813,34 @@ pub fn place_nodes_with(graph: btrace.graph.PathGraph, canvas_w: u64, layout: La
         }
         let n = ids.len()
         let usable = if canvas_w > layout.pad * 2 { canvas_w - layout.pad * 2 } else { canvas_w }
-        let lane = if n == 0 { usable } else { usable / n }
-        let y = layout.header_h + ttl.to_u64() * layout.layer_h + 20
+        let per = live_nodes_per_row(n, canvas_w, layout)
+        let lane = if per == 0 { usable } else { usable / per }
+        let y0 = live_layer_top(graph, ttl, canvas_w, layout)
         let row = loop (i: u64 = 0, row_acc: Vec<Placed> = acc) {
             if i >= n {
                 break row_acc
             }
-            let lane_x = layout.pad + i * lane
-            let drop_x = (lane_x + 22).to_f64()
+            let col = i % per
+            let wrap = i / per
+            let y = y0 + wrap * layout.layer_h
+            let lane_x = layout.pad + col * lane
+            let drop_x = (lane_x + 18).to_f64()
             let drop_y = (y + 18).to_f64()
-            let card_x = (lane_x + 48).to_f64()
+            let card_x = (lane_x + 42).to_f64()
             let card_y = y.to_f64()
-            let max_card = if lane > 56 { (lane - 56).to_f64() } else if lane > 8 { (lane - 8).to_f64() } else { 32.0 }
+            let room = if lane > 52 { lane - 52 } else if lane > 10 { lane - 10 } else { 32 }
+            let max_card = room.to_f64()
             let fitted_card = if max_card > layout.max_card { layout.max_card } else { max_card }
+            let mut_w = if fitted_card < layout.min_card && layout.min_card <= max_card { layout.min_card } else { fitted_card }
+            let limit = if canvas_w > 8 { (canvas_w - 8).to_f64() } else { canvas_w.to_f64() }
+            let card_w = if card_x + mut_w > limit && limit > card_x { limit - card_x } else { mut_w }
             row_acc.push(Placed {
                 id: ids[i],
                 drop_x,
                 drop_y,
                 card_x,
                 card_y,
-                card_w: if fitted_card < layout.min_card && layout.min_card <= max_card { layout.min_card } else { fitted_card },
+                card_w,
                 card_h: layout.card_h,
             })
             continue(i + 1, move row_acc)

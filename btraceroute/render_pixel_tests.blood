@@ -158,8 +158,10 @@ test "pulse_phase moves bright artery beads without covering hop badges" {
 }
 
 priv fn count_drawn_pixels(canvas: Canvas, x0: u64, x1: u64) -> u64 {
-    loop (y: u64 = 0, n: u64 = 0) {
-        if y >= canvas.h {
+    let y0 = 44
+    let y1 = if canvas.h > 28 { canvas.h - 28 } else { canvas.h }
+    loop (y: u64 = y0, n: u64 = 0) {
+        if y >= y1 {
             break n
         }
         let row = loop (x: u64 = x0, rn: u64 = n) {
@@ -231,6 +233,47 @@ test "live canvas fits a wide ECMP graph into the terminal viewport" {
         let layout = Layout.live(result.graph, 640, 360)
         let full = canvas_size_with(result.graph, layout)
         assert full.0 <= 640 || layout.lane == 56
+        let right = count_drawn_pixels(live, 600, 640)
+        assert right > 8
+    }
+}
+
+test "live six-flow row keeps the last hop card inside the frame" {
+    let hops: Vec<btrace.probe_io.ScriptHop> = []
+    hops.push(hop(1, btrace.model.ipv4(0xc0a80101), .TimeExceeded))
+    hops.push(flow_hop(2, 0, btrace.model.ipv4(0x0a1c1013), .TimeExceeded, 0, 9_000_000))
+    hops.push(flow_hop(2, 1, btrace.model.ipv4(0x0a1c1013), .TimeExceeded, 0, 9_000_000))
+    hops.push(flow_hop(2, 2, btrace.model.ipv4(0x0a1c1013), .TimeExceeded, 0, 9_000_000))
+    hops.push(flow_hop(2, 3, btrace.model.ipv4(0x0a1c1062), .TimeExceeded, 0, 9_000_000))
+    hops.push(flow_hop(2, 4, btrace.model.ipv4(0x0a1c1062), .TimeExceeded, 0, 9_000_000))
+    hops.push(flow_hop(2, 5, btrace.model.ipv4(0x0a1c1062), .TimeExceeded, 0, 9_000_000))
+    hops.push(flow_hop(3, 0, btrace.model.ipv4(0x01010101), .TimeExceeded, 0, 9_000_000))
+    hops.push(flow_hop(3, 1, btrace.model.ipv4(0x01010102), .TimeExceeded, 0, 9_000_000))
+    hops.push(flow_hop(3, 2, btrace.model.ipv4(0x01010103), .TimeExceeded, 0, 9_000_000))
+    hops.push(flow_hop(3, 3, btrace.model.ipv4(0x01010104), .TimeExceeded, 0, 9_000_000))
+    hops.push(flow_hop(3, 4, btrace.model.ipv4(0x01010105), .TimeExceeded, 0, 9_000_000))
+    hops.push(flow_hop(3, 5, btrace.model.ipv4(0x01010106), .TimeExceeded, 0, 9_000_000))
+    hops.push(hop(4, btrace.model.ipv4(0x01010101), .Destination))
+    let topo = btrace.probe_io.Topology { src: btrace.model.ipv4(0xc0a80102), hops }
+    let cfg = btrace.model.Config.default()
+    cfg.flows = 6
+    cfg.max_ttl = 6
+    cfg.probes = 1
+    cfg.wait_ns = 1_000_000
+    provide { std.sys.Clock.Live, btrace.probe_io.ProbeIo.Fake(btrace.probe_io.fake_shared(topo, .Udp, btrace.model.ipv4(0x01010101))), btraceroute.rdns.NameSys } {
+        let result = btrace.engine.trace_flows(btrace.model.ipv4(0x01010101), cfg)?
+        let cache = btraceroute.rdns.Cache.new()
+        let snap = render_canvas(result, "1.1.1.1", mut cache, false)
+        assert snap.w >= 2216
+        let live = render_canvas_live(result, "1.1.1.1", mut cache, false, .None, 1200, 700, 0, 0)
+        assert live.w == 1200
+        assert live.h == 700
+        let png = canvas_png(live)
+        assert png_magic(png)
+        let edge = count_drawn_pixels(live, 1192, 1200)
+        assert edge < 40
+        let last = count_drawn_pixels(live, 900, 1188)
+        assert last > 40
     }
 }
 
