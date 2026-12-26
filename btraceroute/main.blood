@@ -123,7 +123,7 @@ struct LiveOutcome {
     snaps: Vec<btrace.engine.TraceResult>
 }
 
-priv fn run_live(args: btraceroute.cli.Args, dest: btrace.model.Ip, cfg: btrace.model.Config) -> LiveOutcome needs { std.sys.Host, std.os.Libc, btraceroute.rdns.NameSys, btraceroute.asn.AsnLookup } fails { btrace.engine.EngineError, btrace.probe_io.ProbeError, std.sys.IoError } {
+priv fn run_live(args: btraceroute.cli.Args, dest: btrace.model.Ip, cfg: btrace.model.Config) -> LiveOutcome needs { std.sys.Host, std.sys.Clock, std.os.Libc, btraceroute.rdns.NameSys, btraceroute.asn.AsnLookup } fails { btrace.engine.EngineError, btrace.probe_io.ProbeError, std.sys.IoError } {
     let watcher = btraceroute.live.open_watch()?
     let state = try {
         btrace.probe_io.open_live_shared(dest, cfg.proto)?
@@ -138,20 +138,34 @@ priv fn run_live(args: btraceroute.cli.Args, dest: btrace.model.Ip, cfg: btrace.
         },
     }
     let screen = btraceroute.live.screen_shared(args.clone(), dest)
+    btraceroute.live.begin_input(screen)
     let traced = try {
-        provide { btrace.probe_io.ProbeIo.Live(dest, move state), btraceroute.live.Screen.Live(screen, move watcher) } {
-            btrace.engine.trace_flows_live(dest, cfg)?
+        provide { btrace.probe_io.ProbeIo.Live(dest, move state), btraceroute.live.Screen.Live(screen, watcher) } {
+            loop (acc: btrace.engine.TraceResult = btrace.engine.trace_flows_live(dest, cfg)?) {
+                if btraceroute.live.aborted(screen) {
+                    break acc
+                }
+                btraceroute.live.hold(screen, watcher, 1_200_000_000)
+                if btraceroute.live.aborted(screen) {
+                    break acc
+                }
+                btraceroute.live.next_cycle(screen)
+                continue(btrace.engine.trace_flows_live(dest, cfg)?)
+            }
         }
     } catch {
         btrace.engine.EngineError.PermissionDenied => {
+            std.sys.Signals.close(move watcher) ?? ()
             btraceroute.live.finish(move screen)
             fail btrace.engine.EngineError.PermissionDenied
         },
         btrace.engine.EngineError.Io { detail } => {
+            std.sys.Signals.close(move watcher) ?? ()
             btraceroute.live.finish(move screen)
             fail btrace.engine.EngineError.Io { detail }
         },
     }
+    std.sys.Signals.close(move watcher) ?? ()
     let stopped = btraceroute.live.aborted(screen)
     let snaps = btraceroute.live.take_snaps(screen)
     btraceroute.live.finish(move screen)

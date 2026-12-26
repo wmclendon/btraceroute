@@ -169,6 +169,23 @@ test "color Unicode graph paints a moving pulse mark" {
     }
 }
 
+test "viewport clips a tall graph to the requested height" {
+    let frame = "one\ntwo\nthree\nfour\nfive\n"
+    let clipped = viewport(frame, 3, 1)
+    assert clipped.contains("two")
+    assert clipped.contains("four")
+    assert !clipped.contains("one")
+    assert !clipped.contains("five")
+}
+
+test "clip_width keeps ANSI color and cuts visible columns" {
+    let painted = btraceroute.style.paint(true, btraceroute.style.BONE, "abcdefghij")
+    let clipped = clip_width(painted, 4)
+    assert clipped.contains("abcd")
+    assert !clipped.contains("efgh")
+    assert clipped.contains("\u{1b}")
+}
+
 test "TCP Unicode and ASCII graphs show protocol and port in the header" {
     let hops: Vec<btrace.probe_io.ScriptHop> = []
     hops.push(hop(1, btrace.model.ipv4(0x0a000001), .TimeExceeded))

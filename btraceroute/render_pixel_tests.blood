@@ -157,6 +157,36 @@ test "pulse_phase moves bright artery beads without covering hop badges" {
     }
 }
 
+test "live canvas fits a wide ECMP graph into the terminal viewport" {
+    let hops: Vec<btrace.probe_io.ScriptHop> = []
+    hops.push(hop(1, btrace.model.ipv4(0x0a000001), .TimeExceeded))
+    hops.push(flow_hop(2, 0, btrace.model.ipv4(0x0a000101), .TimeExceeded, 0, 2_000_000))
+    hops.push(flow_hop(2, 1, btrace.model.ipv4(0x0a000201), .TimeExceeded, 0, 2_000_000))
+    hops.push(flow_hop(2, 2, btrace.model.ipv4(0x0a000301), .TimeExceeded, 0, 2_000_000))
+    hops.push(hop(3, btrace.model.ipv4(0x0a000401), .Destination))
+    let topo = btrace.probe_io.Topology { src: btrace.model.ipv4(0x0a000002), hops }
+    let cfg = btrace.model.Config.default()
+    cfg.flows = 3
+    cfg.max_ttl = 6
+    cfg.probes = 1
+    cfg.wait_ns = 1_000_000
+    provide { std.sys.Clock.Live, btrace.probe_io.ProbeIo.Fake(btrace.probe_io.fake_shared(topo, .Udp, btrace.model.ipv4(0x0a000401))), btraceroute.rdns.NameSys } {
+        let result = btrace.engine.trace_flows(btrace.model.ipv4(0x0a000401), cfg)?
+        let cache = btraceroute.rdns.Cache.new()
+        let live = render_canvas_live(result, "live.test", mut cache, false, .Some(0.2), 640, 360, 0, 0)
+        assert live.w == 640
+        assert live.h == 360
+        let png = canvas_png(live)
+        assert png_magic(png)
+        let scrolled = render_canvas_live(result, "live.test", mut cache, false, .None, 640, 360, 0, 80)
+        assert scrolled.w == 640
+        assert scrolled.h == 360
+        let layout = Layout.live(result.graph, 640, 360)
+        let full = canvas_size_with(result.graph, layout)
+        assert full.0 <= 640 || layout.lane == 56
+    }
+}
+
 test "TCP ECMP diamond PNG renders for IPv4 and IPv6" {
     let hops: Vec<btrace.probe_io.ScriptHop> = []
     hops.push(hop(1, btrace.model.ipv4(0x0a000001), .TimeExceeded))
