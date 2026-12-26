@@ -183,6 +183,9 @@ priv fn run_rounds(dest: btrace.model.Ip, cfg: btrace.model.Config, src: btrace.
         if ttl > cfg.max_ttl {
             break acc
         }
+        if TraceProgress.cancelled() {
+            break acc
+        }
         let next = probe_ttl(dest, cfg, src, ttl, move acc)?
         TraceProgress.hop_done(snapshot(dest, cfg, src, next))
         if TraceProgress.cancelled() || all_done(next) {
@@ -212,6 +215,9 @@ priv fn probe_ttl(dest: btrace.model.Ip, cfg: btrace.model.Config, src: btrace.m
         let cur = acc[i].clone()
         if cur.done {
             continue(i + 1, move acc)
+        }
+        if TraceProgress.cancelled() {
+            break acc
         }
         let hop = trace_hop_flow(dest, cfg, src, ttl, cur.flow_id)?
         let stop = hop.kind is .Destination || hop.kind is .Unreachable
@@ -273,6 +279,9 @@ priv fn trace_hop_flow(dest: btrace.model.Ip, cfg: btrace.model.Config, src: btr
     let tcp = btrace.flow.tcp(src, dest, cfg, flow_id)
     loop (idx: u64 = 0, probes: Vec<btrace.model.ProbeResult> = [], kind: btrace.model.HopKind = .Silent, addr: btrace.model.Ip = btrace.model.unspecified()) {
         if idx >= cfg.probes {
+            break btrace.model.Hop { ttl, probes, kind, addr }
+        }
+        if TraceProgress.cancelled() {
             break btrace.model.Hop { ttl, probes, kind, addr }
         }
         let id = btrace.flow.probe_id(flow_id, ttl, idx, cfg.probes)
@@ -347,11 +356,17 @@ priv fn wait_match(cfg: btrace.model.Config, dest: btrace.model.Ip, udp: btrace.
         if reply is .None {
             if slice && std.sys.Clock.now() < deadline {
                 TraceProgress.tick()
+                if TraceProgress.cancelled() {
+                    break silent_probe(id)
+                }
                 continue
             }
             break silent_probe(id)
         }
         let got = reply ?? btrace.probe_io.Reply { bytes: [], rtt_ns: 0, src: btrace.model.unspecified() }
+        if TraceProgress.cancelled() {
+            break silent_probe(id)
+        }
         if cfg.proto is .Tcp && btrace.tcp.looks_like_tcp(got.bytes) {
             let parsed = try { btrace.tcp.parse_incoming(got.bytes, got.src, local)? } catch {
                 btrace.tcp.TcpError.TooShort | btrace.tcp.TcpError.NotTcp => {

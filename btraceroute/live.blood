@@ -91,19 +91,23 @@ priv fn pixel_size(ws: std.sys.Winsize) -> (u64, u64) {
     (w, if h > 32 { h - 16 } else { h })
 }
 
-priv fn restore_terminal(mode: btraceroute.term_gfx.Mode) needs { std.sys.Stdio } {
-    if mode is .Kitty {
-        std.sys.Stdio.write_out(btraceroute.term_gfx.kitty_delete()) ?? ()
-    }
-    if mode is .Kitty | .Iterm2 {
-        std.sys.Stdio.write_out(btraceroute.term_gfx.restore_cursor()) ?? ()
-    }
-    std.sys.Stdio.write_out(btraceroute.term_gfx.leave_screen()) ?? ()
-    std.sys.Stdio.write_out(btraceroute.style.SHOW_CURSOR) ?? ()
+priv fn write_tty(text: str) needs { std.os.Libc } {
+    std.os.write_raw_all(1, text) ?? ()
 }
 
-priv fn hide_cursor() needs { std.sys.Stdio } {
-    std.sys.Stdio.write_out(btraceroute.style.HIDE_CURSOR) ?? ()
+priv fn restore_terminal(mode: btraceroute.term_gfx.Mode) needs { std.os.Libc } {
+    if mode is .Kitty {
+        write_tty(btraceroute.term_gfx.kitty_delete())
+    }
+    if mode is .Kitty | .Iterm2 {
+        write_tty(btraceroute.term_gfx.restore_cursor())
+    }
+    write_tty(btraceroute.term_gfx.leave_screen())
+    write_tty(btraceroute.style.SHOW_CURSOR)
+}
+
+priv fn hide_cursor() needs { std.os.Libc } {
+    write_tty(btraceroute.style.HIDE_CURSOR)
 }
 
 priv fn saw_signal(watcher: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } {
@@ -203,11 +207,24 @@ priv fn apply_key(mut state: ScreenState, key: Key) {
     }
 }
 
+priv fn stdin_ready() -> bool needs { std.os.Libc } {
+    let batch = std.os.poll_batch(0, std.os.POLLIN)
+    let ready = try { std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), 0)? } catch {
+        std.os.Errno { code: _ } => {
+            return false
+        },
+    }
+    ready > 0 && (batch.items[0].revents & std.os.POLLIN) != 0
+}
+
 priv fn poll_keys(mut state: ScreenState) needs { std.os.Libc } {
     if !state.input_on {
         return
     }
     loop {
+        if !stdin_ready() {
+            break
+        }
         let raw = Vec.filled(16, 0)
         let n = try { std.os.Libc.read(0, mut raw.slice_mut(0, 16))? } catch {
             std.os.Errno { code: _ } => {
@@ -254,7 +271,7 @@ priv fn paint(move state: ScreenState, move result: btrace.engine.TraceResult, c
         return state
     }
     if !state.started {
-        std.sys.Stdio.write_out(btraceroute.term_gfx.enter_screen()) ?? ()
+        write_tty(btraceroute.term_gfx.enter_screen())
         hide_cursor()
         state.started = true
     }
@@ -284,7 +301,7 @@ priv fn paint(move state: ScreenState, move result: btrace.engine.TraceResult, c
         }
         out.push(frame)
         out.push(btraceroute.term_gfx.sync_end())
-        std.sys.Stdio.write_out(out) ?? ()
+        write_tty(out)
         state.prev_lines = 1
         state.last = .Some(filled)
         return state
@@ -304,7 +321,7 @@ priv fn paint(move state: ScreenState, move result: btrace.engine.TraceResult, c
     out.push(drawn_frame)
     out.push("\u{1b}[J")
     out.push(btraceroute.term_gfx.sync_end())
-    std.sys.Stdio.write_out(out) ?? ()
+    write_tty(out)
     state.prev_lines = btraceroute.render_graph.line_count(frame)
     state.last = .Some(filled)
     state
@@ -327,14 +344,6 @@ priv fn restore_input(mut state: ScreenState) needs { std.sys.Tty, std.os.Libc }
     if !state.input_on {
         return
     }
-    let blocking = try {
-        std.os.fcntl_nonblocking(0, false)?
-        true
-    } catch {
-        std.os.Errno { code: _ } => {
-            false
-        },
-    }
     if state.saved_mode is .Some(mode) {
         let fd = std.os.from_raw(0)
         let restored = try {
@@ -347,7 +356,7 @@ priv fn restore_input(mut state: ScreenState) needs { std.sys.Tty, std.os.Libc }
         }
         let raw = std.os.into_raw(move fd)
         let _ = raw
-        if !restored || !blocking {
+        if !restored {
             state.input_on = false
         }
     }
@@ -355,7 +364,7 @@ priv fn restore_input(mut state: ScreenState) needs { std.sys.Tty, std.os.Libc }
     state.saved_mode = .None
 }
 
-priv fn release_screen(move state: Shared<Mutex<ScreenState>>) needs { std.sys.Stdio, std.sys.Tty, std.os.Libc } {
+priv fn release_screen(move state: Shared<Mutex<ScreenState>>) needs { std.sys.Tty, std.os.Libc } {
     Shared.release_mutex_with(move state) { move screen =>
         restore_input(mut screen)
         if screen.started {
@@ -387,19 +396,21 @@ pub fn begin_input(state: Shared<Mutex<ScreenState>>) needs { std.sys.Tty, std.o
         }
         let raw = std.os.into_raw(move fd)
         let _ = raw
-        let nonblock = try {
-            std.os.fcntl_nonblocking(0, true)?
-            true
-        } catch {
-            std.os.Errno { code: _ } => {
-                false
-            },
-        }
         screen.saved_mode = .Some(saved)
         screen.input_on = true
-        if !nonblock {
-            screen.input_on = true
+    }
+}
+
+/// Enter the alternate screen immediately so the live session is visible before the first hop.
+pub fn start(state: Shared<Mutex<ScreenState>>) needs { std.os.Libc } {
+    Shared.with_mutex(state) { mut screen =>
+        if screen.started || screen.aborted {
+            return
         }
+        write_tty(btraceroute.term_gfx.enter_screen())
+        hide_cursor()
+        write_tty("btraceroute probing…  q quit\n")
+        screen.started = true
     }
 }
 

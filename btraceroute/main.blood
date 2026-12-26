@@ -139,6 +139,7 @@ priv fn run_live(args: btraceroute.cli.Args, dest: btrace.model.Ip, cfg: btrace.
     }
     let screen = btraceroute.live.screen_shared(args.clone(), dest)
     btraceroute.live.begin_input(screen)
+    btraceroute.live.start(screen)
     let traced = try {
         provide { btrace.probe_io.ProbeIo.Live(dest, move state), btraceroute.live.Screen.Live(screen, watcher) } {
             loop (acc: btrace.engine.TraceResult = btrace.engine.trace_flows_live(dest, cfg)?) {
