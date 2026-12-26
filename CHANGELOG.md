@@ -4,7 +4,7 @@
 
 - Pin Blood `0.0.23`. Blood `0.0.23` refuses checkout pins older than `0.0.23`, so `workspace.blood` now requires that compiler. Rootless tests, lint, and the Linux binary build pass on `0.0.23`. Windows live traces remain stubbed: `std.os.Libc.socket` / `setsockopt` / `getsockname` / `poll` are still POSIX-only, and `blood build --target windows-x64 --emit ir` still succeeds.
 - Stop the Phase 6 Fake ECMP test from writing a PNG to `/opt/cursor/artifacts`. That Cloud Agent path is missing on a normal macOS or Linux checkout, so `blood test` failed with `std.sys.IoError`. The test still checks the in-memory PNG header.
-- Keep the TTY live graph running until `q` or Ctrl+C. After each Paris pass the display stays up, the artery pulse continues, and the next pass starts automatically. Live Kitty and iTerm2 frames fit the terminal, Unicode graphs clip to the window, and arrow keys or `h`/`j`/`k`/`l` scroll a tall or wide path. Redraws use the alternate screen and replace the previous image in place to cut flicker. `--export-gif` still records the first live pass only.
+- Keep the TTY live graph running until `q` or Ctrl+C. After each Paris pass the display stays up, the artery pulse continues, and the next pass starts automatically. Live Kitty and iTerm2 frames fit the terminal, including wide ECMP diamonds whose snapshot canvas is 1136 pixels across. Unicode graphs clip to the window, and arrow keys or `h`/`j`/`k`/`l` scroll a tall or wide path. Redraws use the alternate screen and replace the previous image in place to cut flicker. `--export-gif` still records the first live pass only.
 
 ## 0.1.0-alpha.7 — 2026-12-24
 

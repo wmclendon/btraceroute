@@ -157,6 +157,53 @@ test "pulse_phase moves bright artery beads without covering hop badges" {
     }
 }
 
+priv fn count_drawn_pixels(canvas: Canvas, x0: u64, x1: u64) -> u64 {
+    loop (y: u64 = 0, n: u64 = 0) {
+        if y >= canvas.h {
+            break n
+        }
+        let row = loop (x: u64 = x0, rn: u64 = n) {
+            if x >= x1 || x >= canvas.w {
+                break rn
+            }
+            let px = pixel_at(canvas, x, y)
+            let drawn = px.0 != 0x11 || px.1 != 0x0d || px.2 != 0x0f
+            continue(x + 1, if drawn { rn + 1 } else { rn })
+        }
+        continue(y + 1, row)
+    }
+}
+
+test "live diamond keeps the rightmost silent hop inside the viewport" {
+    let hops: Vec<btrace.probe_io.ScriptHop> = []
+    hops.push(hop(1, btrace.model.ipv4(0x0a000001), .TimeExceeded))
+    hops.push(flow_hop(2, 0, btrace.model.ipv4(0x0a000101), .TimeExceeded, 0, 2_000_000))
+    hops.push(flow_hop(2, 1, btrace.model.ipv4(0x0a000201), .TimeExceeded, 0b01, 8_000_000))
+    hops.push(flow_hop(2, 2, btrace.model.unspecified(), .Silent, 0xffff, 0))
+    hops.push(hop(3, btrace.model.ipv4(0x0a000301), .TimeExceeded))
+    hops.push(hop(4, btrace.model.ipv4(0x0a000401), .TimeExceeded))
+    hops.push(hop(5, btrace.model.ipv4(0x0a000501), .Destination))
+    let topo = btrace.probe_io.Topology { src: btrace.model.ipv4(0x0a000002), hops }
+    let cfg = btrace.model.Config.default()
+    cfg.flows = 3
+    cfg.max_ttl = 6
+    cfg.probes = 2
+    cfg.wait_ns = 1_000_000
+    provide { std.sys.Clock.Live, btrace.probe_io.ProbeIo.Fake(btrace.probe_io.fake_shared(topo, .Udp, btrace.model.ipv4(0x0a000501))), btraceroute.rdns.NameSys } {
+        let result = btrace.engine.trace_flows(btrace.model.ipv4(0x0a000501), cfg)?
+        let cache = btraceroute.rdns.Cache.new()
+        let snap = render_canvas(result, "ecmp diamond", mut cache, false)
+        assert snap.w >= 1136
+        let live = render_canvas_live(result, "ecmp diamond", mut cache, false, .None, 800, 480, 0, 0)
+        assert live.w == 800
+        assert live.h == 480
+        let right = count_drawn_pixels(live, 720, 800)
+        assert right > 40
+        let png = canvas_png(live)
+        assert png_magic(png)
+    }
+}
+
 test "live canvas fits a wide ECMP graph into the terminal viewport" {
     let hops: Vec<btrace.probe_io.ScriptHop> = []
     hops.push(hop(1, btrace.model.ipv4(0x0a000001), .TimeExceeded))

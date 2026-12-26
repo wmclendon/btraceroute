@@ -830,7 +830,7 @@ priv fn draw_legend_h(mut c: Canvas, legend_h: u64, compact: bool) {
     fill_rect(mut c, 0, y.to_i64(), c.w.to_i64(), legend_h.to_i64(), card())
     fill_rect(mut c, 0, y.to_i64(), c.w.to_i64(), 1, card_border())
     if compact {
-        draw_text(mut c, "q quit   arrows scroll   0%  50%  100%  silent", 16, (y + 18).to_i64(), ash(), 1)
+        draw_text(mut c, "q quit   arrows/hjkl scroll   0%  50%  100%  silent", 16, (y + 10).to_i64(), ash(), 1)
         return
     }
     draw_drop(mut c, 36.0, (y + 38).to_f64(), 0.0, false, false, false, false)
@@ -959,7 +959,42 @@ pub fn render_canvas_pulse(result: btrace.engine.TraceResult, target_name: str, 
 pub fn render_canvas_live(result: btrace.engine.TraceResult, target_name: str, mut cache: btraceroute.rdns.Cache, dns: bool, pulse_phase: Option<f64>, max_w: u64, max_h: u64, scroll_x: u64, scroll_y: u64) -> Canvas needs { btraceroute.rdns.NameSys } {
     let layout = Layout.live(result.graph, max_w, max_h)
     let full = render_canvas_layout(result, target_name, mut cache, dns, pulse_phase, layout, true)
-    crop_view(full, max_w, max_h, scroll_x, scroll_y)
+    let fitted = if max_w > 0 && full.w > max_w { scale_to_width(move full, max_w) } else { full }
+    let view = crop_view(fitted, max_w, max_h, scroll_x, scroll_y)
+    if view.h >= 28 {
+        draw_legend_h(mut view, 28, true)
+    }
+    view
+}
+
+priv fn scale_to_width(move src: Canvas, max_w: u64) -> Canvas {
+    if max_w == 0 || src.w <= max_w {
+        return src
+    }
+    let dst_h = if src.w == 0 { src.h } else { src.h * max_w / src.w }
+    let h = if dst_h == 0 { 1 } else { dst_h }
+    let canvas = Canvas.filled(max_w, h, surface())
+    loop (y: u64 = 0) {
+        if y >= h {
+            break
+        }
+        let sy = y * src.h / h
+        loop (x: u64 = 0) {
+            if x >= max_w {
+                break
+            }
+            let sx = x * src.w / max_w
+            let di = (y * max_w + x) * 4
+            let si = (sy * src.w + sx) * 4
+            canvas.pixels[di] = src.pixels[si]
+            canvas.pixels[di + 1] = src.pixels[si + 1]
+            canvas.pixels[di + 2] = src.pixels[si + 2]
+            canvas.pixels[di + 3] = src.pixels[si + 3]
+            continue(x + 1)
+        }
+        continue(y + 1)
+    }
+    canvas
 }
 
 priv fn render_canvas_layout(result: btrace.engine.TraceResult, target_name: str, mut cache: btraceroute.rdns.Cache, dns: bool, pulse_phase: Option<f64>, layout: Layout, compact: bool) -> Canvas needs { btraceroute.rdns.NameSys } {
@@ -1037,7 +1072,9 @@ priv fn render_canvas_layout(result: btrace.engine.TraceResult, target_name: str
         }
         continue(i + 1)
     }
-    draw_legend_h(mut canvas, layout.legend_h, compact)
+    if !compact {
+        draw_legend_h(mut canvas, layout.legend_h, compact)
+    }
     canvas
 }
 
