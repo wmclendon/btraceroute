@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Pin Blood `0.0.23`. Blood `0.0.23` refuses checkout pins older than `0.0.23`, so `workspace.blood` now requires that compiler. Rootless tests, lint, and the Linux binary build pass on `0.0.23`. Windows live traces remain stubbed: `std.os.Libc.socket` / `setsockopt` / `getsockname` / `poll` are still POSIX-only, and `blood build --target windows-x64 --emit ir` still succeeds.
+
 ## 0.1.0-alpha.7 — 2026-12-24
 
 MPLS label-stack decoding, NAT detection warnings, opt-in per-hop ASN lookups, and a Windows feasibility stub.

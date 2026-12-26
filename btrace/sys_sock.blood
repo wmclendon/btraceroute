@@ -106,7 +106,7 @@ pub fn is_permission_code(code: i32) -> bool {
 pub fn privilege_hint() -> str {
     match std.os.target() {
         .MacOs => "btraceroute needs root on macOS: sudo btraceroute ...",
-        .Windows => "Windows live traceroute is not supported in Blood 0.0.22: Administrator raw sockets and Winsock poll are unverified",
+        .Windows => "Windows live traceroute is not supported in Blood 0.0.23: Administrator raw sockets and Winsock poll are unverified",
         .Linux | .Wasm => "btraceroute needs root or CAP_NET_RAW: sudo setcap cap_net_raw+ep $(which btraceroute)",
     }
 }
