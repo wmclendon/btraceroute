@@ -1,6 +1,6 @@
 namespace btraceroute.render_pixel
 
-/// RGBA canvas used by the blood-drop graph renderer.
+/// RGB image of the live graph, without its text.
 pub struct Canvas {
     pub w: u64
     pub h: u64
@@ -8,45 +8,67 @@ pub struct Canvas {
 }
 
 @derive(Copy)
-priv struct Rgba {
+priv struct Rgb {
     r: u8
     g: u8
     b: u8
-    a: u8
 }
 
-/// Node placement shared by the pixel, SVG, and GIF renderers.
+/// Terminal viewport the graph is painted into.
 @derive(Copy)
-pub struct Placed {
-    pub id: u64
-    pub drop_x: f64
-    pub drop_y: f64
-    pub card_x: f64
-    pub card_y: f64
-    pub card_w: f64
-    pub card_h: f64
+pub struct View {
+    pub cols: u64
+    pub rows: u64
+    pub cell_w: u64
+    pub cell_h: u64
+    pub scroll: u64
 }
 
-priv const DROP_W: f64 = 36.0
-priv const DROP_H: f64 = 44.0
-pub const HEADER_H: u64 = 56
-pub const LEGEND_H: u64 = 78
-pub const LAYER_H: u64 = 148
-pub const PAD: u64 = 28
-
-priv fn rgb(r: u8, g: u8, b: u8) -> Rgba {
-    Rgba { r, g, b, a: 255 }
+/// Pulse bead centre in canvas pixels.
+@derive(Copy)
+pub struct Bead {
+    pub x: f64
+    pub y: f64
 }
 
-priv fn surface() -> Rgba { rgb(0x11, 0x0d, 0x0f) }
-priv fn card() -> Rgba { rgb(0x1a, 0x13, 0x17) }
-priv fn card_border() -> Rgba { rgb(0x35, 0x22, 0x29) }
-priv fn crimson() -> Rgba { rgb(0xc4, 0x1e, 0x3a) }
-priv fn scarlet() -> Rgba { rgb(0xff, 0x24, 0x00) }
-priv fn ember() -> Rgba { rgb(0xff, 0x7a, 0x18) }
-priv fn bone() -> Rgba { rgb(0xed, 0xe3, 0xd4) }
-priv fn ash() -> Rgba { rgb(0x8e, 0x86, 0x80) }
-priv fn ink_dark() -> Rgba { rgb(0x14, 0x0e, 0x11) }
+/// Columns between a drop's anchor cell and its label.
+pub const LEAD: u64 = 3
+
+/// Rows kept free below a row whose links bend, so arteries can curve.
+pub const BEND: u64 = 2
+
+/// Rows of graph between two pulse beads on one path.
+priv const PULSE_ROWS: u64 = 18
+
+priv fn rgb(r: u8, g: u8, b: u8) -> Rgb {
+    Rgb { r, g, b }
+}
+
+priv fn surface() -> Rgb { rgb(0x11, 0x0d, 0x0f) }
+priv fn band() -> Rgb { rgb(0x18, 0x12, 0x15) }
+priv fn bar() -> Rgb { rgb(0x1f, 0x16, 0x1a) }
+priv fn ink_dark() -> Rgb { rgb(0x14, 0x0e, 0x11) }
+
+priv fn tone_rgb(tone: btraceroute.layout.Tone) -> Rgb {
+    match tone {
+        .Bone => rgb(0xed, 0xe3, 0xd4),
+        .Ash => rgb(0x8e, 0x86, 0x80),
+        .Ember => rgb(0xff, 0x7a, 0x18),
+        .Crimson => rgb(0xc4, 0x1e, 0x3a),
+        .Scarlet => rgb(0xff, 0x24, 0x00),
+        .Blood => rgb(0xf0, 0x18, 0x40),
+    }
+}
+
+/// Arteries sit behind the drops, so they use a darker cut of the same tone.
+priv fn artery_rgb(tone: btraceroute.layout.Tone) -> Rgb {
+    match tone {
+        .Ash => rgb(0x4a, 0x43, 0x42),
+        .Ember => rgb(0xb8, 0x58, 0x14),
+        .Blood => rgb(0xc0, 0x14, 0x34),
+        _ => rgb(0x8f, 0x1a, 0x30),
+    }
+}
 
 priv fn clamp01(x: f64) -> f64 {
     std.f64.clamp(x, 0.0, 1.0)
@@ -61,1108 +83,357 @@ priv fn cover(sdf: f64) -> f64 {
     clamp01(0.5 - sdf)
 }
 
-/// Allocate a canvas filled with `fill`.
-priv fn Canvas.filled(w: u64, h: u64, fill: Rgba) -> Canvas {
-    let n = w * h
-    loop (i: u64 = 0, px: Vec<u8> = []) {
-        if i >= n {
-            break Canvas { w, h, pixels: px }
-        }
+priv fn blank(w: u64, h: u64, fill: Rgb) -> Canvas {
+    let px: Vec<u8> = Vec.with_capacity(w * h * 3)
+    for _ in 0..w * h {
         px.push(fill.r)
         px.push(fill.g)
         px.push(fill.b)
-        px.push(fill.a)
-        continue(i + 1, move px)
     }
+    Canvas { w, h, pixels: px }
 }
 
-priv fn in_bounds(c: Canvas, x: i64, y: i64) -> bool {
-    x >= 0 && y >= 0 && x.to_u64() < c.w && y.to_u64() < c.h
-}
-
-priv fn blend(mut c: Canvas, x: i64, y: i64, col: Rgba, alpha: f64) {
-    if !in_bounds(c, x, y) {
+priv fn blend(mut c: Canvas, x: i64, y: i64, col: Rgb, alpha: f64) {
+    if x < 0 || y < 0 || x.to_u64() >= c.w || y.to_u64() >= c.h || alpha <= 0.0 {
         return
     }
-    let a = clamp01(alpha) * (col.a.to_f64() / 255.0)
-    if a <= 0.0 {
-        return
-    }
-    let i = ((y.to_u64() * c.w) + x.to_u64()) * 4
-    let dr = c.pixels[i]
-    let dg = c.pixels[i + 1]
-    let db = c.pixels[i + 2]
-    c.pixels[i] = mix_u8(dr, col.r, a)
-    c.pixels[i + 1] = mix_u8(dg, col.g, a)
-    c.pixels[i + 2] = mix_u8(db, col.b, a)
-    c.pixels[i + 3] = 255
+    let a = clamp01(alpha)
+    let i = (y.to_u64() * c.w + x.to_u64()) * 3
+    c.pixels[i] = mix_u8(c.pixels[i], col.r, a)
+    c.pixels[i + 1] = mix_u8(c.pixels[i + 1], col.g, a)
+    c.pixels[i + 2] = mix_u8(c.pixels[i + 2], col.b, a)
 }
 
-priv fn fill_rect(mut c: Canvas, x: i64, y: i64, w: i64, h: i64, col: Rgba) {
-    loop (yy: i64 = 0) {
-        if yy >= h {
-            break
+priv fn fill_rect(mut c: Canvas, x: u64, y: u64, w: u64, h: u64, col: Rgb) {
+    let x1 = if x + w > c.w { c.w } else { x + w }
+    let y1 = if y + h > c.h { c.h } else { y + h }
+    for yy in y..y1 {
+        for xx in x..x1 {
+            let i = (yy * c.w + xx) * 3
+            c.pixels[i] = col.r
+            c.pixels[i + 1] = col.g
+            c.pixels[i + 2] = col.b
         }
-        loop (xx: i64 = 0) {
-            if xx >= w {
-                break
-            }
-            blend(mut c, x + xx, y + yy, col, 1.0)
-            continue(xx + 1)
-        }
-        continue(yy + 1)
     }
 }
 
-priv fn sd_round_box(px: f64, py: f64, x: f64, y: f64, w: f64, h: f64, r: f64) -> f64 {
-    let cx = x + w * 0.5
-    let cy = y + h * 0.5
-    let dx = std.f64.abs(px - cx) - (w * 0.5 - r)
-    let dy = std.f64.abs(py - cy) - (h * 0.5 - r)
-    let ox = std.f64.max(dx, 0.0)
-    let oy = std.f64.max(dy, 0.0)
-    std.f64.hypot(ox, oy) + std.f64.min(std.f64.max(dx, dy), 0.0) - r
-}
-
-priv fn fill_round_rect(mut c: Canvas, x: f64, y: f64, w: f64, h: f64, r: f64, fill: Rgba, border: Rgba) {
-    let x0 = std.f64.floor(x - 2.0).to_i64()
-    let y0 = std.f64.floor(y - 2.0).to_i64()
-    let x1 = std.f64.floor(x + w + 2.0).to_i64()
-    let y1 = std.f64.floor(y + h + 2.0).to_i64()
-    loop (yy: i64 = y0) {
-        if yy > y1 {
-            break
-        }
-        loop (xx: i64 = x0) {
-            if xx > x1 {
-                break
-            }
-            let sdf = sd_round_box(xx.to_f64() + 0.5, yy.to_f64() + 0.5, x, y, w, h, r)
-            let cov = cover(sdf)
-            if cov > 0.0 {
-                blend(mut c, xx, yy, fill, cov)
-            }
-            let edge = cover(std.f64.abs(sdf) - 0.7)
-            if edge > 0.0 && sdf > -1.6 {
-                blend(mut c, xx, yy, border, edge * 0.95)
-            }
-            continue(xx + 1)
-        }
-        continue(yy + 1)
-    }
-}
-
-/// Signed distance to a blood-drop in local coordinates.
-/// Origin is the drop centre; `y` grows downward. Tip sits near `y = -20`.
+/// Exact signed distance to a teardrop in local units: a 14-unit bulb tapering to a 1.5-unit tip.
+/// `y` grows downward; the drop spans about `-20..20`.
 priv fn drop_sdf(px: f64, py: f64) -> f64 {
-    let r = 14.0
-    let bulb_y = 6.0
-    let tip_y = -20.0
-    let dx = px
-    let dy = py - bulb_y
-    let d_bulb = std.f64.hypot(dx, dy) - r
-    if py >= bulb_y {
-        return d_bulb
-    }
-    let dist_tc = bulb_y - tip_y
-    let tang = std.f64.sqrt(std.f64.max(dist_tc * dist_tc - r * r, 0.0))
-    let tx = r * tang / dist_tc
-    let ty = bulb_y - (r * r) / dist_tc
-    let d_left = sd_segment(px, py, 0.0, tip_y, 0.0 - tx, ty)
-    let d_right = sd_segment(px, py, 0.0, tip_y, tx, ty)
-    let d_tip = std.f64.hypot(px, py - tip_y)
-    let sides = std.f64.min(d_left, d_right)
-    if py < tip_y {
-        return d_tip
-    }
-    // Interior of the upper cone is negative when closer to the axis than the sides.
-    let half = if bulb_y == tip_y { r } else { tx * ((py - tip_y) / (ty - tip_y)) }
-    let inside_cone = std.f64.abs(px) <= half + 0.01 && py >= tip_y && py <= bulb_y
-    let signed_sides = if inside_cone { 0.0 - sides } else { sides }
-    std.f64.min(d_bulb, signed_sides)
-}
-
-priv fn sd_segment(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
-    let vx = bx - ax
-    let vy = by - ay
-    let wx = px - ax
-    let wy = py - ay
-    let vv = vx * vx + vy * vy
-    let t = if vv <= 0.0 { 0.0 } else { std.f64.clamp((wx * vx + wy * vy) / vv, 0.0, 1.0) }
-    std.f64.hypot(px - (ax + vx * t), py - (ay + vy * t))
-}
-
-priv fn fill_color(loss_pct: f64, dest: bool) -> Rgba {
-    if dest {
-        scarlet()
-    } else if loss_pct >= 50.0 {
-        scarlet()
-    } else if loss_pct > 0.0 {
-        ember()
+    let bulb = 14.0
+    let tip = 1.5
+    let h = 24.5
+    let x = std.f64.abs(px)
+    let y = 6.0 - py
+    let b = (bulb - tip) / h
+    let a = std.f64.sqrt(1.0 - b * b)
+    let k = y * a - x * b
+    if k < 0.0 {
+        std.f64.hypot(x, y) - bulb
+    } else if k > a * h {
+        std.f64.hypot(x, y - h) - tip
     } else {
-        crimson()
+        x * a + y * b - bulb
     }
 }
 
-priv fn outline_color(loss_pct: f64, silent: bool, dest: bool) -> Rgba {
-    if dest {
-        scarlet()
-    } else if silent || loss_pct >= 100.0 {
-        ash()
-    } else if loss_pct >= 50.0 {
-        scarlet()
-    } else if loss_pct > 0.0 {
-        ember()
-    } else {
-        crimson()
-    }
-}
-
-/// Rasterize one anti-aliased blood-drop onto `c`.
-/// Fill height is `1.0 - loss_ratio`, clipped to the drop interior.
-priv fn draw_drop(mut c: Canvas, cx: f64, cy: f64, loss_pct: f64, dest: bool, source: bool, looped: bool, silent: bool) {
-    let loss = std.f64.clamp(loss_pct, 0.0, 100.0)
-    let fill_ratio = 1.0 - loss / 100.0
-    let fill = if source { crimson() } else { fill_color(loss, dest) }
-    let outline = if source { bone() } else { outline_color(loss, silent, dest) }
-    let interior = ink_dark()
-    let x0 = std.f64.floor(cx - DROP_W).to_i64()
-    let y0 = std.f64.floor(cy - DROP_H).to_i64()
-    let x1 = std.f64.floor(cx + DROP_W).to_i64()
-    let y1 = std.f64.floor(cy + DROP_H).to_i64()
-    let fill_top = 20.0 - fill_ratio * 38.0
-    loop (yy: i64 = y0) {
-        if yy > y1 {
-            break
-        }
-        loop (xx: i64 = x0) {
-            if xx > x1 {
-                break
-            }
-            let lx = xx.to_f64() + 0.5 - cx
-            let ly = yy.to_f64() + 0.5 - cy
+/// Paint one anti-aliased drop. The fill level is the share of probes that were answered.
+priv fn draw_drop(mut c: Canvas, cx: f64, cy: f64, scale: f64, mark: btraceroute.layout.Mark) {
+    let loss = std.f64.clamp(mark.loss_pct, 0.0, 100.0)
+    let tone = mark.tone
+    let fill = if mark.source { tone_rgb(.Crimson) } else { tone_rgb(tone) }
+    let rim = tone_rgb(tone)
+    let glow = mark.dest
+    let top = 20.0 - (1.0 - loss / 100.0) * 40.0
+    let x0 = std.f64.floor(cx - 22.0 * scale).to_i64()
+    let x1 = std.f64.ceil(cx + 22.0 * scale).to_i64()
+    let y0 = std.f64.floor(cy - 28.0 * scale).to_i64()
+    let y1 = std.f64.ceil(cy + 28.0 * scale).to_i64()
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            let lx = (x.to_f64() + 0.5 - cx) / scale
+            let ly = (y.to_f64() + 0.5 - cy) / scale
             let sdf = drop_sdf(lx, ly)
-            let cov = cover(sdf)
-            if dest && sdf > 0.0 && sdf < 5.5 {
-                let halo = cover(sdf - 3.2) * 0.45
-                blend(mut c, xx, yy, scarlet(), halo)
+            let px = sdf * scale
+            if glow && sdf > 0.0 && sdf < 8.0 {
+                blend(mut c, x, y, rim, (1.0 - sdf / 8.0) * 0.35)
             }
-            if looped && sdf > 0.4 && sdf < 4.2 {
-                blend(mut c, xx, yy, scarlet(), cover(std.f64.abs(sdf - 2.2) - 0.8))
-            }
+            let cov = cover(px)
             if cov > 0.0 {
-                let inside = sdf < -0.35
-                let filled = inside && ly >= fill_top && fill_ratio > 0.0 && !silent && loss < 100.0
-                if filled {
-                    blend(mut c, xx, yy, fill, cov)
-                    // Specular highlight on the upper-left bulb of a healthy drop.
-                    if loss <= 0.0 && !silent {
-                        let hx = lx + 5.0
-                        let hy = ly - 2.0
-                        let spec = 1.0 - std.f64.hypot(hx, hy) / 7.5
-                        if spec > 0.0 && ly < 8.0 {
-                            blend(mut c, xx, yy, bone(), spec * 0.35 * cov)
-                        }
-                    }
-                    // Crisp meniscus at the fill line for partial loss.
-                    if fill_ratio < 1.0 && std.f64.abs(ly - fill_top) < 0.85 {
-                        blend(mut c, xx, yy, bone(), 0.55 * cov)
-                    }
-                } else {
-                    blend(mut c, xx, yy, interior, cov)
+                let level = if loss >= 100.0 { 0.0 } else { cover((top - ly) * scale) }
+                blend(mut c, x, y, ink_dark(), cov)
+                blend(mut c, x, y, fill, cov * level)
+                let shine = 1.0 - std.f64.hypot(lx + 5.0, ly - 3.0) / 7.0
+                if shine > 0.0 {
+                    blend(mut c, x, y, tone_rgb(.Bone), shine * 0.45 * cov * level)
                 }
             }
-            let rim = cover(std.f64.abs(sdf) - 0.85)
-            if rim > 0.0 {
-                blend(mut c, xx, yy, outline, rim)
-            }
-            continue(xx + 1)
+            let edge = if scale < 0.7 { 0.55 } else { 0.9 }
+            blend(mut c, x, y, rim, cover(std.f64.abs(px + edge) - edge))
         }
-        continue(yy + 1)
     }
 }
 
-priv fn draw_glyph(mut c: Canvas, code: u32, x: i64, y: i64, col: Rgba, scale: u64) {
-    let s = if scale == 0 { 1 } else { scale }
-    loop (gy: u64 = 0) {
-        if gy >= btraceroute.font.HEIGHT {
-            break
+/// Artery between two anchors: straight, then an S-curve inside the channel, then straight.
+@derive(Copy)
+priv struct Artery {
+    xa: f64
+    xb: f64
+    top: f64
+    bend0: f64
+    bend1: f64
+    bottom: f64
+}
+
+priv fn artery_x(a: Artery, y: f64) -> f64 {
+    if y <= a.bend0 {
+        return a.xa
+    }
+    if y >= a.bend1 {
+        return a.xb
+    }
+    let t = (y - a.bend0) / (a.bend1 - a.bend0)
+    a.xa + (a.xb - a.xa) * t * t * (3.0 - 2.0 * t)
+}
+
+priv fn artery_slope(a: Artery, y: f64) -> f64 {
+    if y <= a.bend0 || y >= a.bend1 {
+        return 0.0
+    }
+    let span = a.bend1 - a.bend0
+    let t = (y - a.bend0) / span
+    (a.xb - a.xa) * 6.0 * t * (1.0 - t) / span
+}
+
+/// Stroke an artery by its distance along each scanline, so long flat curves stay solid.
+/// `casing` strokes only the middle of the curve, which separates arteries that cross.
+priv fn stroke(mut c: Canvas, a: Artery, half: f64, col: Rgb, casing: bool) {
+    let y0 = if a.top < 0.0 { 0 } else { std.f64.floor(a.top).to_u64() }
+    let y1 = if a.bottom < 0.0 { 0 } else { std.f64.ceil(a.bottom).to_u64() }
+    let span = a.bend1 - a.bend0
+    for yy in y0..if y1 < c.h { y1 } else { c.h } {
+        let y = yy.to_f64() + 0.5
+        if casing && (y < a.bend0 + span * 0.2 || y > a.bend1 - span * 0.2) {
+            continue
         }
-        loop (gx: u64 = 0) {
-            if gx >= btraceroute.font.WIDTH {
-                break
-            }
-            if btraceroute.font.ink(code, gx, gy) {
-                loop (oy: u64 = 0) {
-                    if oy >= s {
-                        break
+        let x = artery_x(a, y)
+        let tilt = std.f64.hypot(1.0, artery_slope(a, y))
+        let wide = (half + 1.0) * tilt
+        let x0 = std.f64.floor(x - wide).to_i64()
+        let x1 = std.f64.ceil(x + wide).to_i64()
+        for xx in x0..=x1 {
+            let d = std.f64.abs(xx.to_f64() + 0.5 - x) / tilt
+            blend(mut c, xx, yy.to_i64(), col, cover(d - half))
+        }
+    }
+}
+
+priv fn body_y(view: View, row: u64) -> f64 {
+    (row.to_f64() + btraceroute.render_graph.TOP.to_f64() - view.scroll.to_f64()) * view.cell_h.to_f64()
+}
+
+priv fn anchor_x(view: View, x: u64) -> f64 {
+    (x.to_f64() + 0.5) * view.cell_w.to_f64()
+}
+
+/// Drop size for a row `h` cells tall, as a scale of the 40-unit drop shape.
+priv fn drop_scale(view: View, h: u64) -> f64 {
+    let tall = view.cell_h.to_f64() * (if h > 1 { 1.3 } else { 0.8 }) / 40.0
+    let wide = view.cell_w.to_f64() * 2.4 / 28.0
+    std.f64.min(tall, wide)
+}
+
+priv fn drop_y(view: View, row: btraceroute.layout.Row) -> f64 {
+    let half = 20.0 * drop_scale(view, row.h)
+    let lead = if row.h > 1 { half + view.cell_h.to_f64() * 0.05 } else { view.cell_h.to_f64() * 0.5 }
+    body_y(view, row.y) + lead
+}
+
+priv fn artery_of(plan: btraceroute.layout.Plan, link: btraceroute.layout.Link, view: View) -> Artery {
+    let a = plan.items[link.from]
+    let b = plan.items[link.to]
+    let ra = plan.rows[a.row]
+    let rb = plan.rows[b.row]
+    let floor = body_y(view, ra.y + ra.h)
+    let ceil = body_y(view, rb.y)
+    let top = if a.node == btraceroute.layout.ROUTE { body_y(view, ra.y) } else { drop_y(view, ra) + 14.0 * drop_scale(view, ra.h) }
+    let bottom = if b.node == btraceroute.layout.ROUTE { ceil } else { drop_y(view, rb) - 17.0 * drop_scale(view, rb.h) }
+    Artery { xa: anchor_x(view, a.x), xb: anchor_x(view, b.x), top, bend0: floor, bend1: ceil, bottom }
+}
+
+/// Lay out `graph` for a pixel frame described by `opt`.
+pub fn plan_for(graph: btrace.graph.PathGraph, mut cache: btraceroute.rdns.Cache, opt: btraceroute.render_graph.Options) -> btraceroute.layout.Plan needs { btraceroute.rdns.NameSys } {
+    let names = btraceroute.layout.labels(graph, mut cache, opt.dns)
+    let cols = if opt.width > 2 { opt.width - 1 } else { opt.width }
+    btraceroute.layout.plan(graph, names, btraceroute.layout.Space { cols, rows: btraceroute.render_graph.body_rows(opt.height), lead: LEAD, bend: BEND }, opt.ascii)
+}
+
+/// Paint arteries and drops for the visible part of `plan`. The text goes on top as terminal cells.
+pub fn paint(plan: btraceroute.layout.Plan, view: View) -> Canvas {
+    let c = blank(view.cols * view.cell_w, view.rows * view.cell_h, surface())
+    let pad = view.cell_w
+    let x0 = if plan.x > 1 { (plan.x - 1) * view.cell_w } else { 0 }
+    let wide = (plan.w - plan.x) * view.cell_w + pad * 2
+    // Faint alternating hop bands tie the hop number to every node of that hop.
+    let odd = false
+    for r in plan.rows {
+        if r.hop.len() > 0 || r.y == 0 {
+            odd = !odd
+        }
+        let y = body_y(view, r.y)
+        if !odd && y >= 0.0 {
+            fill_rect(mut c, x0, y.to_u64(), wide, r.h * view.cell_h, band())
+        }
+    }
+    let unit = view.cell_h.to_f64() / 34.0
+    let order: Vec<btraceroute.layout.Tone> = [.Ash, .Crimson, .Ember, .Blood]
+    for tone in order {
+        for id in 0..plan.items.len() {
+            for casing in [true, false] {
+                for l in plan.links {
+                    if l.from != id || btraceroute.layout.link_tone(l.loss_pct) != tone {
+                        continue
                     }
-                    loop (ox: u64 = 0) {
-                        if ox >= s {
-                            break
-                        }
-                        blend(mut c, x + (gx * s + ox).to_i64(), y + (gy * s + oy).to_i64(), col, 1.0)
-                        // Thicken 1x glyphs slightly so labels stay readable on the dark canvas.
-                        if s == 1 {
-                            blend(mut c, x + gx.to_i64() + 1, y + gy.to_i64(), col, 0.55)
-                        }
-                        continue(ox + 1)
+                    let a = artery_of(plan, l, view)
+                    let half = (1.0 + 0.5 * std.f64.sqrt(l.flows.to_f64())) * unit
+                    if !casing {
+                        stroke(mut c, a, half, artery_rgb(tone), false)
+                    } else if a.xa != a.xb {
+                        stroke(mut c, a, half + 2.5 * unit, surface(), true)
                     }
-                    continue(oy + 1)
                 }
             }
-            continue(gx + 1)
-        }
-        continue(gy + 1)
-    }
-}
-
-priv fn draw_text(mut c: Canvas, text: str, x: i64, y: i64, col: Rgba, scale: u64) {
-    let s = if scale == 0 { 1 } else { scale }
-    let adv = (btraceroute.font.WIDTH * s).to_i64()
-    loop (i: u64 = 0, cx: i64 = x) {
-        if i >= text.len() {
-            break
-        }
-        let pair = btraceroute.font.next_code(text, i)
-        draw_glyph(mut c, pair.0, cx, y, col, s)
-        continue(pair.1, cx + adv)
-    }
-}
-
-priv fn text_width(text: str, scale: u64) -> u64 {
-    let s = if scale == 0 { 1 } else { scale }
-    std.text.char_count(text) * btraceroute.font.WIDTH * s
-}
-
-priv fn ellipsize(text: str, max_chars: u64) -> str {
-    let n = std.text.char_count(text)
-    if n <= max_chars {
-        return text.clone()
-    }
-    if max_chars <= 1 {
-        return "…"
-    }
-    let keep = max_chars - 1
-    loop (i: u64 = 0, seen: u64 = 0) {
-        if i >= text.len() || seen >= keep {
-            let cut = text.floor_char_boundary(i)
-            let s = text[0..cut].clone()
-            s.push("…")
-            break s
-        }
-        let pair = btraceroute.font.next_code(text, i)
-        continue(pair.1, seen + 1)
-    }
-}
-
-priv fn min_ttl(node: btrace.graph.Node) -> u8 {
-    if node.kind is .Source {
-        return 0
-    }
-    loop (i: u64 = 0, best: u8 = 255) {
-        if i >= node.ttls.len() {
-            break best
-        }
-        let t = node.ttls[i]
-        continue(i + 1, if t < best { t } else { best })
-    }
-}
-
-priv fn max_ttl(graph: btrace.graph.PathGraph) -> u8 {
-    loop (i: u64 = 0, best: u8 = 0) {
-        if i >= graph.nodes.len() {
-            break best
-        }
-        let t = min_ttl(graph.nodes[i])
-        continue(i + 1, if t > best { t } else { best })
-    }
-}
-
-priv fn layer_nodes(graph: btrace.graph.PathGraph, ttl: u8) -> Vec<u64> {
-    let ids: Vec<u64> = []
-    for n in graph.nodes {
-        if min_ttl(n) == ttl {
-            ids.push(n.id)
         }
     }
-    ids
-}
-
-priv fn is_loop(node: btrace.graph.Node, graph: btrace.graph.PathGraph) -> bool {
-    for hit in graph.loops {
-        if hit.addr == node.addr {
-            return true
+    for item in plan.items {
+        if item.node == btraceroute.layout.ROUTE {
+            continue
+        }
+        let row = plan.rows[item.row]
+        let y = drop_y(view, row)
+        if y > 0.0 - view.cell_h.to_f64() && y < c.h.to_f64() + view.cell_h.to_f64() {
+            draw_drop(mut c, anchor_x(view, item.x), y, drop_scale(view, row.h), item.mark)
         }
     }
-    false
+    // Header and footer bars also hide whatever scrolled underneath them.
+    let head = view.cell_h * (btraceroute.render_graph.TOP - 1)
+    let foot = (view.rows - 1) * view.cell_h
+    fill_rect(mut c, 0, head, c.w, view.cell_h, surface())
+    fill_rect(mut c, 0, 0, c.w, head, bar())
+    fill_rect(mut c, 0, if foot > view.cell_h { foot - view.cell_h } else { 0 }, c.w, view.cell_h, surface())
+    fill_rect(mut c, 0, foot, c.w, view.cell_h, bar())
+    c
 }
 
-priv fn loss_of(node: btrace.graph.Node) -> f64 {
-    if node.kind is .Silent || node.recv == 0 && !(node.kind is .Source) {
-        100.0
-    } else {
-        node.loss_pct
-    }
-}
-
-priv fn host_primary(node: btrace.graph.Node, mut cache: btraceroute.rdns.Cache, dns: bool) -> str needs { btraceroute.rdns.NameSys } {
-    if node.kind is .Silent {
-        return "*"
-    }
-    if node.kind is .Source {
-        return "src"
-    }
-    let ip = btrace.model.ip_text(node.addr)
-    if !dns {
-        return ip
-    }
-    let name = if node.hostname.len() > 0 && node.hostname != ip {
-        node.hostname.clone()
-    } else {
-        btraceroute.rdns.lookup(mut cache, node.addr, dns)
-    }
-    if name == ip { ip } else { name }
-}
-
-priv fn host_secondary(node: btrace.graph.Node, primary: str) -> str {
-    if node.kind is .Silent || node.kind is .Source {
-        return ""
-    }
-    let ip = btrace.model.ip_text(node.addr)
-    if primary == ip { "" } else { ip }
-}
-
-priv fn ms_short(ns: u64) -> str {
-    let tenths = (ns + 50_000) / 100_000
-    let whole = tenths / 10
-    let frac = tenths % 10
-    let s = ""
-    s.push_u64(whole)
-    s.push(".")
-    s.push_u64(frac)
-    s.push("ms")
-    s
-}
-
-priv fn loss_short(pct: f64) -> str {
-    let n = std.f64.round(pct).to_u64()
-    let s = ""
-    s.push_u64(n)
-    s.push("%")
-    s
-}
-
-priv fn hop_badge(ttl: u8) -> str {
-    let s = ""
-    if ttl < 10 {
-        s.push("0")
-    }
-    s.push_u64(ttl.to_u64())
-    s
-}
-
-priv fn flow_tag(flows: Vec<u64>) -> str {
-    if flows.len() == 0 {
-        return ""
-    }
-    let s = "f"
-    loop (i: u64 = 0, out: str = s) {
-        if i >= flows.len() {
-            break out
+/// Bead positions for `phase` in `[0, 1)`. Beads travel from the source to the destination.
+pub fn beads(plan: btraceroute.layout.Plan, view: View, phase: f64) -> Vec<Bead> {
+    let out: Vec<Bead> = []
+    let waves = plan.h / PULSE_ROWS + 1
+    let span = plan.h.to_f64() * view.cell_h.to_f64() / waves.to_f64()
+    let lo = body_y(view, view.scroll)
+    let hi = lo + (btraceroute.render_graph.body_rows(view.rows) * view.cell_h).to_f64()
+    for k in 0..waves {
+        let y = body_y(view, 0) + (k.to_f64() + std.f64.clamp(phase, 0.0, 0.999)) * span
+        if y < lo || y >= hi {
+            continue
         }
-        if i > 0 {
-            out.push(",")
-        }
-        out.push_u64(flows[i])
-        continue(i + 1, move out)
-    }
-}
-
-priv fn bezier(p0: f64, p1: f64, p2: f64, p3: f64, t: f64) -> f64 {
-    let u = 1.0 - t
-    u * u * u * p0 + 3.0 * u * u * t * p1 + 3.0 * u * t * t * p2 + t * t * t * p3
-}
-
-priv fn stamp_disc(mut c: Canvas, cx: f64, cy: f64, radius: f64, col: Rgba) {
-    let x0 = std.f64.floor(cx - radius - 1.0).to_i64()
-    let y0 = std.f64.floor(cy - radius - 1.0).to_i64()
-    let x1 = std.f64.floor(cx + radius + 1.0).to_i64()
-    let y1 = std.f64.floor(cy + radius + 1.0).to_i64()
-    loop (yy: i64 = y0) {
-        if yy > y1 {
-            break
-        }
-        loop (xx: i64 = x0) {
-            if xx > x1 {
-                break
-            }
-            let d = std.f64.hypot(xx.to_f64() + 0.5 - cx, yy.to_f64() + 0.5 - cy) - radius
-            let cov = cover(d)
-            if cov > 0.0 {
-                blend(mut c, xx, yy, col, cov)
-            }
-            continue(xx + 1)
-        }
-        continue(yy + 1)
-    }
-}
-
-priv fn edge_color(loss: f64, flows: u64) -> Rgba {
-    let base = if loss >= 50.0 {
-        scarlet()
-    } else if loss > 0.0 {
-        ember()
-    } else {
-        crimson()
-    }
-    if flows > 1 {
-        rgb(mix_u8(base.r, 255, 0.18), mix_u8(base.g, 80, 0.12), mix_u8(base.b, 80, 0.12))
-    } else {
-        base
-    }
-}
-
-priv fn draw_edge(mut c: Canvas, x0: f64, y0: f64, x1: f64, y1: f64, col: Rgba, thick: f64) {
-    let c1x = x0
-    let c1y = y0 + (y1 - y0) * 0.45
-    let c2x = x1
-    let c2y = y1 - (y1 - y0) * 0.45
-    loop (i: u64 = 0) {
-        if i > 96 {
-            break
-        }
-        let t = i.to_f64() / 96.0
-        let x = bezier(x0, c1x, c2x, x1, t)
-        let y = bezier(y0, c1y, c2y, y1, t)
-        stamp_disc(mut c, x, y, thick, col)
-        continue(i + 1)
-    }
-}
-
-priv fn stamp_glow(mut c: Canvas, cx: f64, cy: f64, radius: f64, col: Rgba, alpha: f64) {
-    let x0 = std.f64.floor(cx - radius - 1.0).to_i64()
-    let y0 = std.f64.floor(cy - radius - 1.0).to_i64()
-    let x1 = std.f64.floor(cx + radius + 1.0).to_i64()
-    let y1 = std.f64.floor(cy + radius + 1.0).to_i64()
-    loop (yy: i64 = y0) {
-        if yy > y1 {
-            break
-        }
-        loop (xx: i64 = x0) {
-            if xx > x1 {
-                break
-            }
-            let d = std.f64.hypot(xx.to_f64() + 0.5 - cx, yy.to_f64() + 0.5 - cy)
-            let fall = 1.0 - d / radius
-            if fall > 0.0 {
-                blend(mut c, xx, yy, col, fall * fall * alpha)
-            }
-            continue(xx + 1)
-        }
-        continue(yy + 1)
-    }
-}
-
-priv fn bezier_point(x0: f64, y0: f64, x1: f64, y1: f64, t: f64) -> (f64, f64) {
-    let c1x = x0
-    let c1y = y0 + (y1 - y0) * 0.45
-    let c2x = x1
-    let c2y = y1 - (y1 - y0) * 0.45
-    (bezier(x0, c1x, c2x, x1, t), bezier(y0, c1y, c2y, y1, t))
-}
-
-/// Sliding pulse bead plus a short trailing glow along one artery.
-priv fn draw_pulse(mut c: Canvas, x0: f64, y0: f64, x1: f64, y1: f64, phase: f64, loss: f64) {
-    let silent = loss >= 100.0
-    let span = if silent { 0.42 } else { 1.0 }
-    let t = std.f64.clamp(phase, 0.0, 0.999) * span
-    let head = bezier_point(x0, y0, x1, y1, t)
-    if silent {
-        stamp_glow(mut c, head.0, head.1, 5.5, ash(), 0.28)
-        stamp_disc(mut c, head.0, head.1, 1.6, ash())
-        return
-    }
-    let trail_col = if loss >= 50.0 { scarlet() } else if loss > 0.0 { ember() } else { crimson() }
-    loop (k: u64 = 1) {
-        if k > 7 {
-            break
-        }
-        let back = t - k.to_f64() * 0.028
-        if back > 0.0 {
-            let p = bezier_point(x0, y0, x1, y1, back)
-            let fade = 0.42 - k.to_f64() * 0.05
-            stamp_glow(mut c, p.0, p.1, 4.2 - k.to_f64() * 0.25, trail_col, fade)
-        }
-        continue(k + 1)
-    }
-    stamp_glow(mut c, head.0, head.1, 9.0, scarlet(), 0.38)
-    stamp_glow(mut c, head.0, head.1, 6.0, crimson(), 0.55)
-    stamp_disc(mut c, head.0, head.1, 3.1, scarlet())
-    stamp_disc(mut c, head.0, head.1, 1.7, bone())
-}
-
-priv fn badge_label(edge: btrace.graph.Edge) -> str {
-    let s = ms_short(edge.delta_ns)
-    s.push(" · ")
-    s.push(loss_short(edge.loss_pct))
-    s
-}
-
-priv fn draw_badge(mut c: Canvas, cx: f64, cy: f64, text: str, col: Rgba) {
-    let tw = text_width(text, 1).to_f64()
-    let w = tw + 16.0
-    let h = 20.0
-    fill_round_rect(mut c, cx - w * 0.5, cy - h * 0.5, w, h, 8.0, card(), card_border())
-    draw_text(mut c, text, (cx - tw * 0.5).to_i64(), (cy - 8.0).to_i64(), col, 1)
-}
-
-priv fn find_placed(placed: Vec<Placed>, id: u64) -> Option<Placed> {
-    for p in placed {
-        if p.id == id {
-            return .Some(p)
-        }
-    }
-    .None
-}
-
-priv fn proto_text(result: btrace.engine.TraceResult) -> str {
-    if result.proto is .Icmp {
-        return "ICMP"
-    }
-    if result.proto is .Tcp {
-        let label = "TCP port "
-        label.push_u64(result.config.dst_port.to_u64())
-        return label
-    }
-    "UDP"
-}
-
-priv fn family_text(ip: btrace.model.Ip) -> str {
-    if btrace.model.is_v6(ip) { "IPv6" } else { "IPv4" }
-}
-
-/// Pixel layout used by snapshot, GIF, SVG, and live graph renders.
-pub struct Layout {
-    pub pad: u64
-    pub header_h: u64
-    pub legend_h: u64
-    pub layer_h: u64
-    pub lane: u64
-    pub min_w: u64
-    pub card_h: f64
-    pub min_card: f64
-    pub max_card: f64
-}
-
-/// Full-size layout for snapshots, SVG, and GIF export.
-pub fn Layout.snapshot() -> Layout {
-    Layout { pad: PAD, header_h: HEADER_H, legend_h: LEGEND_H, layer_h: LAYER_H, lane: 360, min_w: 720, card_h: 64.0, min_card: 220.0, max_card: 340.0 }
-}
-
-priv fn widest_layer(graph: btrace.graph.PathGraph) -> u64 {
-    let last = max_ttl(graph)
-    loop (ttl: u8 = 0, best: u64 = 1) {
-        if ttl > last {
-            break best
-        }
-        let n = layer_nodes(graph, ttl).len()
-        let next = if n > best { n } else { best }
-        if ttl == 255 {
-            break next
-        }
-        continue(ttl + 1, next)
-    }
-}
-
-/// Compact live layout that shrinks lanes so ECMP graphs fit `max_w` pixels.
-pub fn Layout.live(graph: btrace.graph.PathGraph, max_w: u64, max_h: u64) -> Layout {
-    let widest = widest_layer(graph)
-    let pad = 16
-    let usable = if max_w > pad * 2 + 80 { max_w - pad * 2 } else { 80 }
-    let fitted = if widest == 0 { usable } else { usable / widest }
-    let lane = if fitted < 56 { 56 } else if fitted > 260 { 260 } else { fitted }
-    let layers = max_ttl(graph).to_u64() + 1
-    let chrome = 44 + 52 + 12
-    let room = if max_h > chrome + 48 { max_h - chrome } else { 48 }
-    let fitted_h = if layers == 0 { 72 } else { room / layers }
-    let layer_h = if fitted_h < 56 { 56 } else if fitted_h > 88 { 88 } else { fitted_h }
-    Layout { pad, header_h: 44, legend_h: 52, layer_h, lane, min_w: if max_w < 320 { 320 } else { max_w }, card_h: 48.0, min_card: 48.0, max_card: 240.0 }
-}
-
-/// Layout metrics for a graph: canvas size grows with ECMP width and hop count.
-pub fn canvas_size(graph: btrace.graph.PathGraph) -> (u64, u64) {
-    let last = max_ttl(graph)
-    let layers = last.to_u64() + 1
-    let widest = widest_layer(graph)
-    let lane = 360
-    let w = PAD * 2 + widest * lane
-    let h = HEADER_H + layers * LAYER_H + LEGEND_H + 16
-    (if w < 720 { 720 } else { w }, h)
-}
-
-priv const LIVE_MIN_LANE: u64 = 210
-
-priv fn live_nodes_per_row(n: u64, canvas_w: u64, layout: Layout) -> u64 {
-    if n == 0 {
-        return 1
-    }
-    let usable = if canvas_w > layout.pad * 2 { canvas_w - layout.pad * 2 } else { canvas_w }
-    let fit = if usable < LIVE_MIN_LANE { 1 } else { usable / LIVE_MIN_LANE }
-    if n < fit { n } else { fit }
-}
-
-priv fn live_layer_rows(n: u64, canvas_w: u64, layout: Layout) -> u64 {
-    let per = live_nodes_per_row(n, canvas_w, layout)
-    if n == 0 { 1 } else { (n + per - 1) / per }
-}
-
-priv fn live_layer_top(graph: btrace.graph.PathGraph, ttl: u8, canvas_w: u64, layout: Layout) -> u64 {
-    loop (t: u8 = 0, y: u64 = layout.header_h + 20) {
-        if t >= ttl {
-            break y
-        }
-        let n = layer_nodes(graph, t).len()
-        let rows = if n == 0 { 0 } else { live_layer_rows(n, canvas_w, layout) }
-        if t == 255 {
-            break y
-        }
-        continue(t + 1, y + rows * layout.layer_h)
-    }
-}
-
-/// Canvas size for `graph` under `layout`.
-pub fn canvas_size_with(graph: btrace.graph.PathGraph, layout: Layout) -> (u64, u64) {
-    let last = max_ttl(graph)
-    let widest = widest_layer(graph)
-    let raw_w = layout.pad * 2 + widest * layout.lane
-    let w = if raw_w < layout.min_w { layout.min_w } else { raw_w }
-    let rows = loop (ttl: u8 = 0, acc: u64 = 0) {
-        if ttl > last {
-            break acc
-        }
-        let n = layer_nodes(graph, ttl).len()
-        let add = if n == 0 { 0 } else { live_layer_rows(n, w, layout) }
-        if ttl == 255 {
-            break acc + add
-        }
-        continue(ttl + 1, acc + add)
-    }
-    let layers = if rows == 0 { last.to_u64() + 1 } else { rows }
-    let h = layout.header_h + layers * layout.layer_h + layout.legend_h + 16
-    (w, h)
-}
-
-/// Place every graph node onto the shared DAG lanes.
-pub fn place_nodes(graph: btrace.graph.PathGraph, canvas_w: u64) -> Vec<Placed> {
-    let last = max_ttl(graph)
-    let placed: Vec<Placed> = []
-    loop (ttl: u8 = 0, acc: Vec<Placed> = placed) {
-        if ttl > last {
-            break acc
-        }
-        let ids = layer_nodes(graph, ttl)
-        if ids.len() == 0 {
-            if ttl == 255 { break acc }
-            continue(ttl + 1, move acc)
-        }
-        let n = ids.len()
-        let usable = canvas_w - PAD * 2
-        let lane = usable / n
-        let y = HEADER_H + ttl.to_u64() * LAYER_H + 36
-        let row = loop (i: u64 = 0, row_acc: Vec<Placed> = acc) {
-            if i >= n {
-                break row_acc
-            }
-            let lane_x = PAD + i * lane
-            let drop_x = (lane_x + 28).to_f64()
-            let drop_y = (y + 22).to_f64()
-            let card_x = (lane_x + 56).to_f64()
-            let card_y = y.to_f64()
-            let max_card = (lane - 68).to_f64()
-            row_acc.push(Placed {
-                id: ids[i],
-                drop_x,
-                drop_y,
-                card_x,
-                card_y,
-                card_w: if max_card < 220.0 { 220.0 } else if max_card > 340.0 { 340.0 } else { max_card },
-                card_h: 64.0,
-            })
-            continue(i + 1, move row_acc)
-        }
-        if ttl == 255 {
-            break row
-        }
-        continue(ttl + 1, move row)
-    }
-}
-
-/// Place nodes using `layout` metrics.
-pub fn place_nodes_with(graph: btrace.graph.PathGraph, canvas_w: u64, layout: Layout) -> Vec<Placed> {
-    let last = max_ttl(graph)
-    let placed: Vec<Placed> = []
-    loop (ttl: u8 = 0, acc: Vec<Placed> = placed) {
-        if ttl > last {
-            break acc
-        }
-        let ids = layer_nodes(graph, ttl)
-        if ids.len() == 0 {
-            if ttl == 255 { break acc }
-            continue(ttl + 1, move acc)
-        }
-        let n = ids.len()
-        let usable = if canvas_w > layout.pad * 2 { canvas_w - layout.pad * 2 } else { canvas_w }
-        let per = live_nodes_per_row(n, canvas_w, layout)
-        let lane = if per == 0 { usable } else { usable / per }
-        let y0 = live_layer_top(graph, ttl, canvas_w, layout)
-        let row = loop (i: u64 = 0, row_acc: Vec<Placed> = acc) {
-            if i >= n {
-                break row_acc
-            }
-            let col = i % per
-            let wrap = i / per
-            let y = y0 + wrap * layout.layer_h
-            let lane_x = layout.pad + col * lane
-            let drop_x = (lane_x + 18).to_f64()
-            let drop_y = (y + 18).to_f64()
-            let card_x = (lane_x + 42).to_f64()
-            let card_y = y.to_f64()
-            let room = if lane > 52 { lane - 52 } else if lane > 10 { lane - 10 } else { 32 }
-            let max_card = room.to_f64()
-            let fitted_card = if max_card > layout.max_card { layout.max_card } else { max_card }
-            let mut_w = if fitted_card < layout.min_card && layout.min_card <= max_card { layout.min_card } else { fitted_card }
-            let limit = if canvas_w > 8 { (canvas_w - 8).to_f64() } else { canvas_w.to_f64() }
-            let card_w = if card_x + mut_w > limit && limit > card_x { limit - card_x } else { mut_w }
-            row_acc.push(Placed {
-                id: ids[i],
-                drop_x,
-                drop_y,
-                card_x,
-                card_y,
-                card_w,
-                card_h: layout.card_h,
-            })
-            continue(i + 1, move row_acc)
-        }
-        if ttl == 255 {
-            break row
-        }
-        continue(ttl + 1, move row)
-    }
-}
-
-priv fn draw_header(mut c: Canvas, target: str, result: btrace.engine.TraceResult) {
-    draw_header_h(mut c, target, result, HEADER_H)
-}
-
-priv fn draw_header_h(mut c: Canvas, target: str, result: btrace.engine.TraceResult, header_h: u64) {
-    fill_rect(mut c, 0, 0, c.w.to_i64(), header_h.to_i64(), card())
-    fill_rect(mut c, 0, header_h.to_i64() - 1, c.w.to_i64(), 1, card_border())
-    let title = "btraceroute "
-    title.push(target)
-    title.push("  ·  ")
-    title.push(proto_text(result))
-    title.push("  ·  ")
-    title.push(family_text(result.target))
-    title.push("  ·  ")
-    title.push_u64(result.flows.len())
-    title.push(" flows")
-    draw_text(mut c, ellipsize(title, (c.w / 8) - 4), 20, 20, bone(), 1)
-}
-
-priv fn draw_legend(mut c: Canvas) {
-    draw_legend_h(mut c, LEGEND_H, false)
-}
-
-priv fn draw_legend_h(mut c: Canvas, legend_h: u64, compact: bool) {
-    let y = c.h - legend_h
-    fill_rect(mut c, 0, y.to_i64(), c.w.to_i64(), legend_h.to_i64(), card())
-    fill_rect(mut c, 0, y.to_i64(), c.w.to_i64(), 1, card_border())
-    if compact {
-        draw_text(mut c, "q quit   arrows/hjkl scroll   0%  50%  100%  silent", 16, (y + 10).to_i64(), ash(), 1)
-        return
-    }
-    draw_drop(mut c, 36.0, (y + 38).to_f64(), 0.0, false, false, false, false)
-    draw_text(mut c, "0% loss", 58, (y + 30).to_i64(), ash(), 1)
-    draw_drop(mut c, 150.0, (y + 38).to_f64(), 50.0, false, false, false, false)
-    draw_text(mut c, "50%", 172, (y + 30).to_i64(), ash(), 1)
-    draw_drop(mut c, 230.0, (y + 38).to_f64(), 100.0, false, false, false, true)
-    draw_text(mut c, "100%", 252, (y + 30).to_i64(), ash(), 1)
-    draw_text(mut c, "healthy", 340, (y + 30).to_i64(), crimson(), 1)
-    draw_text(mut c, "elevated", 420, (y + 30).to_i64(), ember(), 1)
-    draw_text(mut c, "lossy / dest", 510, (y + 30).to_i64(), scarlet(), 1)
-    draw_text(mut c, "silent", 630, (y + 30).to_i64(), ash(), 1)
-}
-
-priv fn node_subline(node: btrace.graph.Node, secondary: str) -> str {
-    let s = ""
-    if secondary.len() > 0 {
-        s.push(secondary)
-        s.push("  ")
-    }
-    if node.kind is .Silent || (node.recv == 0 && !(node.kind is .Source)) {
-        s.push("*  ")
-        s.push(loss_short(100.0))
-    } else if node.kind is .Source {
-        s.push("origin")
-    } else {
-        s.push(ms_short(node.avg_ns))
-        s.push("  ")
-        s.push(loss_short(node.loss_pct))
-    }
-    let tag = flow_tag(node.flows)
-    if tag.len() > 0 && !(node.kind is .Source) {
-        s.push("  ")
-        s.push(tag)
-    }
-    s
-}
-
-priv fn tag_color(node: btrace.graph.Node) -> Rgba {
-    if node.nat_detected { scarlet() } else { ember() }
-}
-
-/// Render `graph` into an RGBA canvas.
-pub fn render_canvas(result: btrace.engine.TraceResult, target_name: str, mut cache: btraceroute.rdns.Cache, dns: bool) -> Canvas needs { btraceroute.rdns.NameSys } {
-    render_canvas_pulse(result, target_name, mut cache, dns, .None)
-}
-
-/// Render `graph` with an optional artery pulse in `[0.0, 1.0)`.
-pub fn render_canvas_pulse(result: btrace.engine.TraceResult, target_name: str, mut cache: btraceroute.rdns.Cache, dns: bool, pulse_phase: Option<f64>) -> Canvas needs { btraceroute.rdns.NameSys } {
-    let graph = result.graph.clone()
-    let size = canvas_size(graph)
-    let canvas = Canvas.filled(size.0, size.1, surface())
-    let placed = place_nodes(graph, canvas.w)
-    draw_header(mut canvas, target_name, result)
-    loop (i: u64 = 0) {
-        if i >= graph.edges.len() {
-            break
-        }
-        let e = graph.edges[i].clone()
-        if find_placed(placed, e.from) is .Some(a) && find_placed(placed, e.to) is .Some(b) {
-            let col = edge_color(e.loss_pct, e.flows.len())
-            let thick = if e.flows.len() > 1 { 1.85 } else { 1.55 }
-            draw_edge(mut canvas, a.drop_x, a.drop_y + 22.0, b.drop_x, b.drop_y - 22.0, col, thick)
-            if pulse_phase is .Some(phase) {
-                draw_pulse(mut canvas, a.drop_x, a.drop_y + 22.0, b.drop_x, b.drop_y - 22.0, phase, e.loss_pct)
+        for l in plan.links {
+            let a = artery_of(plan, l, view)
+            // Nothing flows past a hop that never answers.
+            if y >= a.top && y < a.bottom && l.loss_pct < 100.0 {
+                out.push(Bead { x: artery_x(a, y), y })
             }
         }
-        continue(i + 1)
     }
-    loop (i: u64 = 0) {
-        if i >= graph.edges.len() {
-            break
-        }
-        let e = graph.edges[i].clone()
-        if find_placed(placed, e.from) is .Some(a) && find_placed(placed, e.to) is .Some(b) {
-            let mx = (a.drop_x + b.drop_x) * 0.5
-            let my = (a.drop_y + b.drop_y) * 0.5
-            let shift = if a.drop_x == b.drop_x {
-                36.0
-            } else if b.drop_x > a.drop_x {
-                22.0
-            } else {
-                0.0 - 22.0
-            }
-            let label = badge_label(e)
-            draw_badge(mut canvas, mx + shift, my, label, if e.loss_pct > 0.0 { ember() } else { bone() })
-        }
-        continue(i + 1)
-    }
-    loop (i: u64 = 0) {
-        if i >= placed.len() {
-            break
-        }
-        let p = placed[i]
-        let node = graph.nodes[p.id].clone()
-        fill_round_rect(mut canvas, p.card_x, p.card_y, p.card_w, p.card_h, 10.0, card(), card_border())
-        let silent = node.kind is .Silent || (node.recv == 0 && !(node.kind is .Source))
-        draw_drop(mut canvas, p.drop_x, p.drop_y, loss_of(node), node.kind is .Destination, node.kind is .Source, is_loop(node, graph), silent)
-        let badge = if node.kind is .Source { "00" } else { hop_badge(min_ttl(node)) }
-        draw_text(mut canvas, badge, (p.card_x + 10.0).to_i64(), (p.card_y + 8.0).to_i64(), ember(), 1)
-        let max_chars = if p.card_w > 40.0 { ((p.card_w - 36.0) / 8.0).to_u64() } else { 8 }
-        let primary = ellipsize(host_primary(node, mut cache, dns), max_chars)
-        draw_text(mut canvas, primary, (p.card_x + 34.0).to_i64(), (p.card_y + 8.0).to_i64(), bone(), 1)
-        let secondary = host_secondary(node, primary)
-        let budget = max_chars + 2
-        let sub = ellipsize(node_subline(node, secondary), budget)
-        draw_text(mut canvas, sub, (p.card_x + 10.0).to_i64(), (p.card_y + 36.0).to_i64(), ash(), 1)
-        let extra = btrace.graph.node_tags(node)
-        if extra.len() > 0 {
-            let used = std.text.char_count(sub)
-            if budget > used + 2 {
-                let tagged = "  "
-                tagged.push(extra)
-                let shown = ellipsize(tagged, budget - used)
-                let x = p.card_x + 10.0 + used.to_f64() * 8.0
-                draw_text(mut canvas, shown, x.to_i64(), (p.card_y + 36.0).to_i64(), tag_color(node), 1)
-            }
-        }
-        continue(i + 1)
-    }
-    draw_legend(mut canvas)
-    canvas
+    out
 }
 
-/// Live canvas fitted toward `max_w`×`max_h` pixels, then cropped to that viewport.
-pub fn render_canvas_live(result: btrace.engine.TraceResult, target_name: str, mut cache: btraceroute.rdns.Cache, dns: bool, pulse_phase: Option<f64>, max_w: u64, max_h: u64, scroll_x: u64, scroll_y: u64) -> Canvas needs { btraceroute.rdns.NameSys } {
-    let layout = Layout.live(result.graph, max_w, max_h)
-    let full = render_canvas_layout(result, target_name, mut cache, dns, pulse_phase, layout, true)
-    let fitted = if max_w > 0 && full.w > max_w { scale_to_width(move full, max_w) } else { full }
-    let view = crop_view(fitted, max_w, max_h, scroll_x, scroll_y)
-    if view.h >= 28 {
-        draw_legend_h(mut view, 28, true)
-    }
-    view
+priv fn bead_radius(cell_h: u64) -> f64 {
+    cell_h.to_f64() * 0.32
 }
 
-priv fn scale_to_width(move src: Canvas, max_w: u64) -> Canvas {
-    if max_w == 0 || src.w <= max_w {
-        return src
+/// Colour and opacity of the bead sprite at distance `d` from its centre.
+priv fn bead_at(d: f64, radius: f64) -> (Rgb, f64) {
+    let core = radius * 0.34
+    if d <= core + 0.5 {
+        let tip = clamp01(1.0 - d / (core * 0.8))
+        let hot = tone_rgb(.Scarlet)
+        let bone = tone_rgb(.Bone)
+        return (rgb(mix_u8(hot.r, bone.r, tip), mix_u8(hot.g, bone.g, tip), mix_u8(hot.b, bone.b, tip)), 1.0)
     }
-    let dst_h = if src.w == 0 { src.h } else { src.h * max_w / src.w }
-    let h = if dst_h == 0 { 1 } else { dst_h }
-    let canvas = Canvas.filled(max_w, h, surface())
-    loop (y: u64 = 0) {
-        if y >= h {
-            break
-        }
-        let sy = y * src.h / h
-        loop (x: u64 = 0) {
-            if x >= max_w {
-                break
-            }
-            let sx = x * src.w / max_w
-            let di = (y * max_w + x) * 4
-            let si = (sy * src.w + sx) * 4
-            canvas.pixels[di] = src.pixels[si]
-            canvas.pixels[di + 1] = src.pixels[si + 1]
-            canvas.pixels[di + 2] = src.pixels[si + 2]
-            canvas.pixels[di + 3] = src.pixels[si + 3]
-            continue(x + 1)
-        }
-        continue(y + 1)
-    }
-    canvas
+    let fall = clamp01(1.0 - d / radius)
+    (tone_rgb(.Scarlet), fall * fall * 0.9)
 }
 
-priv fn render_canvas_layout(result: btrace.engine.TraceResult, target_name: str, mut cache: btraceroute.rdns.Cache, dns: bool, pulse_phase: Option<f64>, layout: Layout, compact: bool) -> Canvas needs { btraceroute.rdns.NameSys } {
-    let graph = result.graph.clone()
-    let size = canvas_size_with(graph, layout)
-    let canvas = Canvas.filled(size.0, size.1, surface())
-    let placed = place_nodes_with(graph, canvas.w, layout)
-    draw_header_h(mut canvas, target_name, result, layout.header_h)
-    // Arteries first so node cards sit above the curves.
-    loop (i: u64 = 0) {
-        if i >= graph.edges.len() {
-            break
-        }
-        let e = graph.edges[i].clone()
-        if find_placed(placed, e.from) is .Some(a) && find_placed(placed, e.to) is .Some(b) {
-            let col = edge_color(e.loss_pct, e.flows.len())
-            let thick = if e.flows.len() > 1 { 1.85 } else { 1.55 }
-            draw_edge(mut canvas, a.drop_x, a.drop_y + 22.0, b.drop_x, b.drop_y - 22.0, col, thick)
-            if pulse_phase is .Some(phase) {
-                draw_pulse(mut canvas, a.drop_x, a.drop_y + 22.0, b.drop_x, b.drop_y - 22.0, phase, e.loss_pct)
-            }
-        }
-        continue(i + 1)
-    }
-    loop (i: u64 = 0) {
-        if i >= graph.edges.len() {
-            break
-        }
-        let e = graph.edges[i].clone()
-        if find_placed(placed, e.from) is .Some(a) && find_placed(placed, e.to) is .Some(b) {
-            let mx = (a.drop_x + b.drop_x) * 0.5
-            let my = (a.drop_y + b.drop_y) * 0.5
-            let shift = if a.drop_x == b.drop_x {
-                36.0
-            } else if b.drop_x > a.drop_x {
-                22.0
-            } else {
-                0.0 - 22.0
-            }
-            let label = badge_label(e)
-            draw_badge(mut canvas, mx + shift, my, label, if e.loss_pct > 0.0 { ember() } else { bone() })
-        }
-        continue(i + 1)
-    }
-    loop (i: u64 = 0) {
-        if i >= placed.len() {
-            break
-        }
-        let p = placed[i]
-        let node = graph.nodes[p.id].clone()
-        fill_round_rect(mut canvas, p.card_x, p.card_y, p.card_w, p.card_h, 10.0, card(), card_border())
-        let silent = node.kind is .Silent || (node.recv == 0 && !(node.kind is .Source))
-        draw_drop(mut canvas, p.drop_x, p.drop_y, loss_of(node), node.kind is .Destination, node.kind is .Source, is_loop(node, graph), silent)
-        let badge = if node.kind is .Source { "00" } else { hop_badge(min_ttl(node)) }
-        let title_y: u64 = if compact { 6 } else { 8 }
-        let sub_y: u64 = if compact { 26 } else { 36 }
-        draw_text(mut canvas, badge, (p.card_x + 10.0).to_i64(), (p.card_y + title_y.to_f64()).to_i64(), ember(), 1)
-        let max_chars = if p.card_w > 40.0 { ((p.card_w - 36.0) / 8.0).to_u64() } else { 8 }
-        let primary = ellipsize(host_primary(node, mut cache, dns), max_chars)
-        draw_text(mut canvas, primary, (p.card_x + 34.0).to_i64(), (p.card_y + title_y.to_f64()).to_i64(), bone(), 1)
-        let secondary = host_secondary(node, primary)
-        let budget = max_chars + 2
-        let sub = ellipsize(node_subline(node, secondary), budget)
-        draw_text(mut canvas, sub, (p.card_x + 10.0).to_i64(), (p.card_y + sub_y.to_f64()).to_i64(), ash(), 1)
-        let extra = btrace.graph.node_tags(node)
-        if extra.len() > 0 {
-            let used = std.text.char_count(sub)
-            if budget > used + 2 {
-                let tagged = "  "
-                tagged.push(extra)
-                let shown = ellipsize(tagged, budget - used)
-                let x = p.card_x + 10.0 + used.to_f64() * 8.0
-                draw_text(mut canvas, shown, x.to_i64(), (p.card_y + sub_y.to_f64()).to_i64(), tag_color(node), 1)
-            }
-        }
-        continue(i + 1)
-    }
-    if !compact {
-        draw_legend_h(mut canvas, layout.legend_h, compact)
-    }
-    canvas
+/// Side of the square bead sprite in pixels.
+pub fn bead_size(cell_h: u64) -> u64 {
+    std.f64.ceil(bead_radius(cell_h) * 2.0).to_u64() + 2
 }
 
-/// Crop or pad `src` to a `max_w`×`max_h` live viewport starting at `scroll_x`,`scroll_y`.
-pub fn crop_view(src: Canvas, max_w: u64, max_h: u64, scroll_x: u64, scroll_y: u64) -> Canvas {
-    let w = if max_w == 0 { src.w } else { max_w }
-    let h = if max_h == 0 { src.h } else { max_h }
-    let max_scroll_x = if src.w > w { src.w - w } else { 0 }
-    let max_scroll_y = if src.h > h { src.h - h } else { 0 }
-    let x0 = if scroll_x > max_scroll_x { max_scroll_x } else { scroll_x }
-    let y0 = if scroll_y > max_scroll_y { max_scroll_y } else { scroll_y }
-    let canvas = Canvas.filled(w, h, surface())
-    loop (y: u64 = 0) {
-        if y >= h {
-            break
+/// Transparent PNG of one glowing bead.
+pub fn bead_png(cell_h: u64) -> Vec<u8> {
+    let n = bead_size(cell_h)
+    let mid = n.to_f64() / 2.0
+    let raw: Vec<u8> = []
+    for y in 0..n {
+        raw.push(0)
+        for x in 0..n {
+            let d = std.f64.hypot(x.to_f64() + 0.5 - mid, y.to_f64() + 0.5 - mid)
+            let p = bead_at(d, bead_radius(cell_h))
+            raw.push(p.0.r)
+            raw.push(p.0.g)
+            raw.push(p.0.b)
+            raw.push(mix_u8(0, 255, p.1))
         }
-        let sy = y0 + y
-        if sy >= src.h {
-            break
-        }
-        loop (x: u64 = 0) {
-            if x >= w {
-                break
-            }
-            let sx = x0 + x
-            if sx < src.w {
-                let di = (y * w + x) * 4
-                let si = (sy * src.w + sx) * 4
-                canvas.pixels[di] = src.pixels[si]
-                canvas.pixels[di + 1] = src.pixels[si + 1]
-                canvas.pixels[di + 2] = src.pixels[si + 2]
-                canvas.pixels[di + 3] = src.pixels[si + 3]
-            }
-            continue(x + 1)
-        }
-        continue(y + 1)
     }
-    canvas
+    png_bytes(n, n, 6, raw)
+}
+
+/// Blend beads straight into `c`, for terminals without movable image placements.
+pub fn paint_beads(mut c: Canvas, at: Vec<Bead>, cell_h: u64) {
+    let r = bead_radius(cell_h)
+    for b in at {
+        for y in std.f64.floor(b.y - r).to_i64()..=std.f64.ceil(b.y + r).to_i64() {
+            for x in std.f64.floor(b.x - r).to_i64()..=std.f64.ceil(b.x + r).to_i64() {
+                let p = bead_at(std.f64.hypot(x.to_f64() + 0.5 - b.x, y.to_f64() + 0.5 - b.y), r)
+                blend(mut c, x, y, p.0, p.1)
+            }
+        }
+    }
+}
+
+/// Rasterize `g` with the built-in font, for terminals that cannot show text over an image.
+pub fn paint_text(mut c: Canvas, g: btraceroute.grid.Grid, cell_w: u64, cell_h: u64) {
+    let sx = cell_w / btraceroute.font.WIDTH
+    let sy = cell_h / btraceroute.font.HEIGHT
+    let fit = if sx < sy { sx } else { sy }
+    let s = if fit == 0 { 1 } else { fit }
+    let dy = if cell_h > btraceroute.font.HEIGHT * s { (cell_h - btraceroute.font.HEIGHT * s) / 2 } else { 0 }
+    let dx = if cell_w > btraceroute.font.WIDTH * s { (cell_w - btraceroute.font.WIDTH * s) / 2 } else { 0 }
+    for y in 0..g.h {
+        for x in 0..g.w {
+            let cell = g.cells[y * g.w + x]
+            if cell.code == 32 {
+                continue
+            }
+            let col = tone_rgb(cell.tone)
+            for gy in 0..btraceroute.font.HEIGHT {
+                for gx in 0..btraceroute.font.WIDTH {
+                    if btraceroute.font.ink(cell.code, gx, gy) {
+                        // Thicken each stroke a little: the font is one pixel wide at 1x.
+                        let px = x * cell_w + dx + gx * s
+                        let py = y * cell_h + dy + gy * s
+                        for oy in 0..s {
+                            for ox in 0..s {
+                                blend(mut c, (px + ox).to_i64(), (py + oy).to_i64(), col, 1.0)
+                            }
+                            blend(mut c, (px + s).to_i64(), (py + oy).to_i64(), col, 0.5)
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 priv fn push_u32_be(mut out: Vec<u8>, v: u32) {
@@ -1211,113 +482,44 @@ priv fn append_bytes(move dst: Vec<u8>, src: Vec<u8>) -> Vec<u8> {
     }
 }
 
-/// Encode a canvas as PNG bytes.
-pub fn canvas_png(canvas: Canvas) -> Vec<u8> {
-    let raw = loop (y: u64 = 0, acc: Vec<u8> = []) {
-        if y >= canvas.h {
-            break acc
-        }
-        acc.push(0)
-        let row = y * canvas.w * 4
-        let filled = loop (x: u64 = 0, row_acc: Vec<u8> = acc) {
-            if x >= canvas.w * 4 {
-                break row_acc
-            }
-            row_acc.push(canvas.pixels[row + x])
-            continue(x + 1, move row_acc)
-        }
-        continue(y + 1, move filled)
-    }
+priv fn png_bytes(w: u64, h: u64, color_type: u8, raw: Vec<u8>) -> Vec<u8> {
     let ihdr: Vec<u8> = []
-    push_u32_be(mut ihdr, canvas.w.to_u32())
-    push_u32_be(mut ihdr, canvas.h.to_u32())
+    push_u32_be(mut ihdr, w.to_u32())
+    push_u32_be(mut ihdr, h.to_u32())
     ihdr.push(8)
-    ihdr.push(6)
+    ihdr.push(color_type)
     ihdr.push(0)
     ihdr.push(0)
     ihdr.push(0)
-    let idat = std.compress.deflate.deflate_zlib(raw)
     let out: Vec<u8> = [0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n']
     let with_ihdr = append_bytes(move out, png_chunk("IHDR", ihdr))
-    let with_idat = append_bytes(move with_ihdr, png_chunk("IDAT", idat))
+    let with_idat = append_bytes(move with_ihdr, png_chunk("IDAT", std.compress.deflate.deflate_zlib_level(raw, 1)))
     append_bytes(move with_idat, png_chunk("IEND", []))
 }
 
-/// Render the path graph as PNG bytes.
-pub fn render_png(result: btrace.engine.TraceResult, target_name: str, mut cache: btraceroute.rdns.Cache, dns: bool) -> Vec<u8> needs { btraceroute.rdns.NameSys } {
-    canvas_png(render_canvas(result, target_name, mut cache, dns))
-}
-
-/// Render the path graph as PNG bytes with an optional artery pulse.
-pub fn render_png_pulse(result: btrace.engine.TraceResult, target_name: str, mut cache: btraceroute.rdns.Cache, dns: bool, pulse_phase: Option<f64>) -> Vec<u8> needs { btraceroute.rdns.NameSys } {
-    canvas_png(render_canvas_pulse(result, target_name, mut cache, dns, pulse_phase))
-}
-
-/// Render a live PNG fitted to the terminal viewport.
-pub fn render_png_live(result: btrace.engine.TraceResult, target_name: str, mut cache: btraceroute.rdns.Cache, dns: bool, pulse_phase: Option<f64>, max_w: u64, max_h: u64, scroll_x: u64, scroll_y: u64) -> Vec<u8> needs { btraceroute.rdns.NameSys } {
-    canvas_png(render_canvas_live(result, target_name, mut cache, dns, pulse_phase, max_w, max_h, scroll_x, scroll_y))
-}
-
-priv fn blit_canvas(mut dst: Canvas, src: Canvas) {
-    let copy_w = if src.w < dst.w { src.w } else { dst.w }
-    let copy_h = if src.h < dst.h { src.h } else { dst.h }
-    loop (y: u64 = 0) {
-        if y >= copy_h {
-            break
-        }
-        loop (x: u64 = 0) {
-            if x >= copy_w {
-                break
+/// Encode a canvas as PNG bytes. Rows that repeat the one above cost almost nothing.
+pub fn canvas_png(c: Canvas) -> Vec<u8> {
+    let stride = c.w * 3
+    let raw: Vec<u8> = Vec.with_capacity((stride + 1) * c.h)
+    for y in 0..c.h {
+        let at = y * stride
+        if y == 0 {
+            raw.push(0)
+            for i in 0..stride {
+                raw.push(c.pixels[i])
             }
-            let si = (y * src.w + x) * 4
-            let di = (y * dst.w + x) * 4
-            dst.pixels[di] = src.pixels[si]
-            dst.pixels[di + 1] = src.pixels[si + 1]
-            dst.pixels[di + 2] = src.pixels[si + 2]
-            dst.pixels[di + 3] = src.pixels[si + 3]
-            continue(x + 1)
+        } else {
+            raw.push(2)
+            for i in at..at + stride {
+                raw.push(((c.pixels[i].to_u64() + 256 - c.pixels[i - stride].to_u64()) & 255).to_u8())
+            }
         }
-        continue(y + 1)
     }
+    png_bytes(c.w, c.h, 2, raw)
 }
 
-/// Pad `src` onto a `w`×`h` surface so GIF frames share one canvas.
-pub fn pad_canvas(move src: Canvas, w: u64, h: u64) -> Canvas {
-    if src.w == w && src.h == h {
-        return src
-    }
-    let canvas = Canvas.filled(w, h, surface())
-    blit_canvas(mut canvas, src)
-    canvas
-}
-
-/// Rasterize a lone blood-drop for fill-level tests. Returns `(width, height, rgba)`.
-priv fn drop_preview(loss_pct: f64) -> Canvas {
-    let canvas = Canvas.filled(64, 72, surface())
-    let silent = loss_pct >= 100.0
-    draw_drop(mut canvas, 32.0, 38.0, loss_pct, false, false, false, silent)
-    canvas
-}
-
-/// Count interior pixels whose red channel is at least `min_r` (crimson/ember/scarlet fill).
-priv fn count_fill_pixels(canvas: Canvas, min_r: u8) -> u64 {
-    loop (i: u64 = 0, n: u64 = 0) {
-        if i + 3 >= canvas.pixels.len() {
-            break n
-        }
-        let r = canvas.pixels[i]
-        let g = canvas.pixels[i + 1]
-        let b = canvas.pixels[i + 2]
-        let hit = r >= min_r && r > g && r > b
-        continue(i + 4, if hit { n + 1 } else { n })
-    }
-}
-
-/// Sample a pixel as `(r, g, b)`.
-priv fn pixel_at(canvas: Canvas, x: u64, y: u64) -> (u8, u8, u8) {
-    if x >= canvas.w || y >= canvas.h {
-        return (0, 0, 0)
-    }
-    let i = (y * canvas.w + x) * 4
-    (canvas.pixels[i], canvas.pixels[i + 1], canvas.pixels[i + 2])
+/// RGB value at `(x, y)`, for tests.
+priv fn pixel_at(c: Canvas, x: u64, y: u64) -> (u8, u8, u8) {
+    let i = (y * c.w + x) * 3
+    (c.pixels[i], c.pixels[i + 1], c.pixels[i + 2])
 }

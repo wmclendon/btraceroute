@@ -88,7 +88,7 @@ priv fn socket_addr(ip: btrace.model.Ip, port: u16) -> std.sys.SocketAddr {
 }
 
 priv fn windows_unsupported() -> str {
-    "Windows live traceroute is not supported: Blood 0.0.23 has no Winsock poll, and Administrator raw sockets are unverified"
+    "Windows live traceroute is not supported: Blood 0.0.25 has no Winsock poll, and Administrator raw sockets are unverified"
 }
 
 priv fn discover_src(dest: btrace.model.Ip) -> btrace.model.Ip needs { std.os.Libc } fails { ProbeError } {

@@ -103,12 +103,6 @@ pub fn probe_from_env(args: btraceroute.cli.Args, tty: bool) -> Probe needs { st
     Probe { tty, tmux, term, term_program: program, ghostty, kitty_window, requested: args.graphics.clone(), ascii: args.ascii }
 }
 
-priv fn slice_str(text: str, start: u64, end: u64) -> str {
-    let a = if start > text.len() { text.len() } else { start }
-    let b = if end > text.len() { text.len() } else { end }
-    text[a..b].clone()
-}
-
 /// Enter the alternate screen and park the cursor at home.
 pub fn enter_screen() -> str {
     "\u{1b}[?1049h\u{1b}[H\u{1b}[2J"
@@ -134,101 +128,86 @@ pub fn home() -> str {
     "\u{1b}[H"
 }
 
-/// Kitty graphics delete for image id 1.
-pub fn kitty_delete() -> str {
-    "\u{1b}_Ga=d,d=i,i=1,q=2\u{1b}\\"
-}
-
-/// Save cursor (DECSC).
-pub fn save_cursor() -> str {
-    "\u{1b}[s"
-}
-
-/// Restore cursor (DECRC).
-pub fn restore_cursor() -> str {
-    "\u{1b}[u"
-}
-
-priv fn kitty_place(cols: u64, rows: u64) -> str {
-    if cols == 0 || rows == 0 {
-        return ""
-    }
-    let s = ",c="
-    s.push_u64(cols)
-    s.push(",r=")
-    s.push_u64(rows)
+/// Move the cursor to a zero-based cell.
+pub fn move_to(col: u64, row: u64) -> str {
+    let s = "\u{1b}["
+    s.push_u64(row + 1)
+    s.push(";")
+    s.push_u64(col + 1)
+    s.push("H")
     s
 }
 
-/// Encode PNG bytes as a chunked Kitty graphics transmission.
-pub fn kitty_transmit(png: Vec<u8>) -> str {
-    kitty_transmit_raw(png)
+/// Erase from the cursor to the end of the line.
+pub const CLEAR_REST: str = "\u{1b}[K"
+
+/// Kitty image id of the graph picture, drawn under the text.
+pub const GRAPH_IMAGE: u64 = 1
+
+/// Kitty image id of the pulse bead sprite.
+pub const BEAD_IMAGE: u64 = 2
+
+/// Remove every placement of a Kitty image but keep its pixels.
+pub fn kitty_unplace(id: u64) -> str {
+    let s = "\u{1b}_Ga=d,d=i,i="
+    s.push_u64(id)
+    s.push(",q=2\u{1b}\\")
+    s
 }
 
-/// Encode a Kitty transmission scaled into `cols`×`rows` terminal cells.
-pub fn kitty_transmit_fit(png: Vec<u8>, cols: u64, rows: u64) -> str {
-    if cols == 0 || rows == 0 {
-        return kitty_transmit_raw(png)
-    }
-    kitty_transmit_placed(png, cols, rows)
+/// Delete both live images and free their pixels.
+pub fn kitty_delete() -> str {
+    "\u{1b}_Ga=d,d=I,i=1,q=2\u{1b}\\\u{1b}_Ga=d,d=I,i=2,q=2\u{1b}\\"
 }
 
-priv fn kitty_transmit_raw(png: Vec<u8>) -> str {
-    kitty_transmit_placed(png, 0, 0)
-}
-
-priv fn kitty_transmit_placed(png: Vec<u8>, cols: u64, rows: u64) -> str {
+priv fn kitty_send(png: Vec<u8>, control: str) -> str {
     let b64 = std.enc.base64_str(png, .Standard)
-    if b64.len() == 0 {
-        return ""
-    }
-    let place = kitty_place(cols, rows)
-    if b64.len() <= CHUNK {
-        let one = "\u{1b}_Ga=T,f=100,i=1,q=2,m=0"
-        one.push(place)
-        one.push(";")
-        one.push(b64)
-        one.push("\u{1b}\\")
-        return one
-    }
     let out = ""
-    loop (off: u64 = 0, acc: str = out, first: bool = true) {
-        if off >= b64.len() {
-            break acc
-        }
+    let off: u64 = 0
+    while off < b64.len() {
         let next = if off + CHUNK < b64.len() { off + CHUNK } else { b64.len() }
-        let last = next >= b64.len()
-        let chunk = slice_str(b64, off, next)
-        if first {
-            acc.push("\u{1b}_Ga=T,f=100,i=1,q=2,m=1")
-            acc.push(place)
-            acc.push(";")
-        } else if last {
-            acc.push("\u{1b}_Gm=0;")
-        } else {
-            acc.push("\u{1b}_Gm=1;")
+        out.push("\u{1b}_G")
+        if off == 0 {
+            out.push(control)
+            out.push(",")
         }
-        acc.push(chunk)
-        acc.push("\u{1b}\\")
-        continue(next, move acc, false)
+        out.push(if next < b64.len() { "m=1;" } else { "m=0;" })
+        out.push(b64[off..next])
+        out.push("\u{1b}\\")
+        off = next
     }
+    out
 }
 
-/// Encode PNG bytes as an iTerm2 inline image.
-pub fn iterm2_transmit(png: Vec<u8>) -> str {
-    iterm2_transmit_fit(png, 0, 0)
+/// Replace the graph picture. It covers `cols`×`rows` cells from the cursor, sits under the text, and leaves the cursor alone.
+pub fn kitty_graph(png: Vec<u8>, cols: u64, rows: u64) -> str {
+    let control = "a=T,f=100,i=1,p=1,q=2,C=1,z=-2,c="
+    control.push_u64(cols)
+    control.push(",r=")
+    control.push_u64(rows)
+    kitty_send(png, control)
+}
+
+/// Upload the bead sprite without showing it.
+pub fn kitty_bead_upload(png: Vec<u8>) -> str {
+    kitty_send(png, "a=t,f=100,i=2,q=2")
+}
+
+/// Show one bead at the cursor's cell, shifted by a sub-cell pixel offset.
+pub fn kitty_bead(placement: u64, dx: u64, dy: u64) -> str {
+    let s = "\u{1b}_Ga=p,i=2,p="
+    s.push_u64(placement)
+    s.push(",X=")
+    s.push_u64(dx)
+    s.push(",Y=")
+    s.push_u64(dy)
+    s.push(",C=1,z=-1,q=2\u{1b}\\")
+    s
 }
 
 /// Encode an iTerm2 inline image fitted to `cols`×`rows` cells.
 pub fn iterm2_transmit_fit(png: Vec<u8>, cols: u64, rows: u64) -> str {
-    if cols == 0 && rows == 0 {
-        return iterm2_transmit_raw(png)
-    }
     iterm2_transmit_placed(png, cols, rows)
-}
-
-priv fn iterm2_transmit_raw(png: Vec<u8>) -> str {
-    iterm2_transmit_placed(png, 0, 0)
 }
 
 priv fn iterm2_transmit_placed(png: Vec<u8>, cols: u64, rows: u64) -> str {
@@ -247,53 +226,5 @@ priv fn iterm2_transmit_placed(png: Vec<u8>, cols: u64, rows: u64) -> str {
     out.push(":")
     out.push(b64)
     out.push("\u{07}")
-    out
-}
-
-/// Frame a live Kitty redraw: restore, replace image id 1 in place, keep cursor parked.
-pub fn kitty_redraw(png: Vec<u8>, first: bool) -> str {
-    let out = ""
-    if first {
-        out.push(save_cursor())
-    } else {
-        out.push(restore_cursor())
-    }
-    out.push(kitty_transmit(png))
-    out
-}
-
-/// Frame a live Kitty redraw fitted to the terminal cell grid.
-pub fn kitty_redraw_fit(png: Vec<u8>, first: bool, cols: u64, rows: u64) -> str {
-    let out = ""
-    if first {
-        out.push(save_cursor())
-    } else {
-        out.push(restore_cursor())
-    }
-    out.push(kitty_transmit_fit(png, cols, rows))
-    out
-}
-
-/// Frame a live iTerm2 redraw.
-pub fn iterm2_redraw(png: Vec<u8>, first: bool) -> str {
-    let out = ""
-    if first {
-        out.push(save_cursor())
-    } else {
-        out.push(restore_cursor())
-    }
-    out.push(iterm2_transmit(png))
-    out
-}
-
-/// Frame a live iTerm2 redraw fitted to the terminal cell grid.
-pub fn iterm2_redraw_fit(png: Vec<u8>, first: bool, cols: u64, rows: u64) -> str {
-    let out = ""
-    if first {
-        out.push(save_cursor())
-    } else {
-        out.push(restore_cursor())
-    }
-    out.push(iterm2_transmit_fit(png, cols, rows))
     out
 }

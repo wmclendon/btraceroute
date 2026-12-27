@@ -1,6 +1,6 @@
 namespace btraceroute.live
 
-test "live keys map q, arrows, and vim scroll" {
+test "live keys map q, arrows, paging, and vim scroll" {
     assert parse_key(['q']) is .Quit
     assert parse_key(['Q']) is .Quit
     assert parse_key([3]) is .Quit
@@ -8,10 +8,10 @@ test "live keys map q, arrows, and vim scroll" {
     assert parse_key([27, '[', 'B']) is .Down
     assert parse_key(['k']) is .Up
     assert parse_key(['j']) is .Down
-    assert parse_key(['h']) is .Left
-    assert parse_key(['l']) is .Right
-    assert parse_key([27, '[', 'C']) is .Right
-    assert parse_key([27, '[', 'D']) is .Left
+    assert parse_key([' ']) is .PageDown
+    assert parse_key(['b']) is .PageUp
+    assert parse_key([27, '[', '5', '~']) is .PageUp
+    assert parse_key([27, '[', '6', '~']) is .PageDown
     assert parse_key(['g']) is .Home
     assert parse_key(['G']) is .End
     assert parse_key(['x']) is .None

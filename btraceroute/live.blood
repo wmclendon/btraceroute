@@ -2,21 +2,27 @@ namespace btraceroute.live
 
 /// Mutable live-redraw state.
 pub struct ScreenState {
-    pub prev_lines: u64
     pub args: btraceroute.cli.Args
     pub dest: btrace.model.Ip
     pub started: bool
     pub aborted: bool
     pub mode: btraceroute.term_gfx.Mode
     pub pulse_phase: f64
+    /// Graph on screen. After the first pass this is always a complete pass.
     pub last: Option<btrace.engine.TraceResult>
-    pub snaps: Vec<btrace.engine.TraceResult>
+    pub plan: Option<btraceroute.layout.Plan>
+    /// Bumped whenever `last` changes, so ticks can skip unchanged work.
+    pub rev: u64
+    pub shown_plan: str
+    pub shown_image: str
+    pub shown_text: str
+    pub bead_cell: u64
     pub asn_cache: btraceroute.asn.Cache
     pub dns_cache: btraceroute.rdns.Cache
-    pub scroll_x: u64
     pub scroll_y: u64
     pub cycle: u64
-    pub record_snaps: bool
+    /// Last TTL probed in the running pass. `0` between passes.
+    pub probing: u64
     pub input_on: bool
     pub saved_mode: Option<std.sys.TtyMode>
 }
@@ -28,8 +34,8 @@ pub enum Key {
     Quit
     Up
     Down
-    Left
-    Right
+    PageUp
+    PageDown
     Home
     End
 }
@@ -79,16 +85,11 @@ priv fn stdout_winsize() -> std.sys.Winsize needs { std.sys.Tty, std.os.Libc } {
     }
 }
 
-priv fn stdout_width() -> u64 needs { std.sys.Tty, std.os.Libc } {
-    stdout_winsize().cols.to_u64()
-}
-
-priv fn pixel_size(ws: std.sys.Winsize) -> (u64, u64) {
-    let cols = if ws.cols == 0 { 80 } else { ws.cols.to_u64() }
-    let rows = if ws.rows == 0 { 24 } else { ws.rows.to_u64() }
-    let w = if ws.x_pixels > 0 { ws.x_pixels.to_u64() } else { cols * 8 }
-    let h = if ws.y_pixels > 0 { ws.y_pixels.to_u64() } else { rows * 16 }
-    (w, if h > 32 { h - 16 } else { h })
+/// Pixel size of one terminal cell, guessed when the terminal does not report it.
+priv fn cell_size(ws: std.sys.Winsize) -> (u64, u64) {
+    let w = ws.x_pixels.to_u64() / ws.cols.to_u64()
+    let h = ws.y_pixels.to_u64() / ws.rows.to_u64()
+    if w < 4 || h < 8 { (8, 16) } else { (w, h) }
 }
 
 priv fn write_tty(text: str) needs { std.os.Libc } {
@@ -98,9 +99,6 @@ priv fn write_tty(text: str) needs { std.os.Libc } {
 priv fn restore_terminal(mode: btraceroute.term_gfx.Mode) needs { std.os.Libc } {
     if mode is .Kitty {
         write_tty(btraceroute.term_gfx.kitty_delete())
-    }
-    if mode is .Kitty | .Iterm2 {
-        write_tty(btraceroute.term_gfx.restore_cursor())
     }
     write_tty(btraceroute.term_gfx.leave_screen())
     write_tty(btraceroute.style.SHOW_CURSOR)
@@ -133,11 +131,11 @@ pub fn parse_key(bytes: [u8]) -> Key {
     if bytes[0] == 'j' || bytes[0] == 'J' {
         return .Down
     }
-    if bytes[0] == 'h' {
-        return .Left
+    if bytes[0] == ' ' {
+        return .PageDown
     }
-    if bytes[0] == 'l' {
-        return .Right
+    if bytes[0] == 'b' {
+        return .PageUp
     }
     if bytes[0] == 'g' {
         return .Home
@@ -152,11 +150,11 @@ pub fn parse_key(bytes: [u8]) -> Key {
         if bytes[2] == 'B' {
             return .Down
         }
-        if bytes[2] == 'C' {
-            return .Right
+        if bytes[2] == '5' {
+            return .PageUp
         }
-        if bytes[2] == 'D' {
-            return .Left
+        if bytes[2] == '6' {
+            return .PageDown
         }
         if bytes[2] == 'H' {
             return .Home
@@ -168,42 +166,35 @@ pub fn parse_key(bytes: [u8]) -> Key {
     .None
 }
 
+priv const LINE: u64 = 2
+priv const PAGE: u64 = 16
+
 priv fn apply_key(mut state: ScreenState, key: Key) {
-    if key is .Quit {
-        state.aborted = true
-        return
-    }
-    if key is .Up {
-        if state.scroll_y > 24 {
-            state.scroll_y = state.scroll_y - 24
-        } else {
+    let y = state.scroll_y
+    match key {
+        .Quit => {
+            state.aborted = true
+        },
+        .Up => {
+            state.scroll_y = if y > LINE { y - LINE } else { 0 }
+        },
+        .Down => {
+            state.scroll_y = y + LINE
+        },
+        .PageUp => {
+            state.scroll_y = if y > PAGE { y - PAGE } else { 0 }
+        },
+        .PageDown => {
+            state.scroll_y = y + PAGE
+        },
+        .Home => {
             state.scroll_y = 0
-        }
-        return
-    }
-    if key is .Down {
-        state.scroll_y = state.scroll_y + 24
-        return
-    }
-    if key is .Left {
-        if state.scroll_x > 24 {
-            state.scroll_x = state.scroll_x - 24
-        } else {
-            state.scroll_x = 0
-        }
-        return
-    }
-    if key is .Right {
-        state.scroll_x = state.scroll_x + 24
-        return
-    }
-    if key is .Home {
-        state.scroll_x = 0
-        state.scroll_y = 0
-        return
-    }
-    if key is .End {
-        state.scroll_y = 1_000_000
+        },
+        // Painting clamps this to the last useful row.
+        .End => {
+            state.scroll_y = 1_000_000
+        },
+        .None => {},
     }
 }
 
@@ -248,95 +239,131 @@ priv fn poll_keys(mut state: ScreenState) needs { std.os.Libc } {
     }
 }
 
-priv fn pulse_of(state: ScreenState, clean: bool) -> Option<f64> {
-    if clean || state.args.no_pulse {
-        .None
-    } else {
-        .Some(state.pulse_phase)
-    }
-}
-
-priv fn footer_text(state: ScreenState) -> str {
-    let s = "q quit   arrows/hjkl scroll   cycle "
+priv fn note_text(state: ScreenState) -> str {
+    let s = "pass "
     s.push_u64(state.cycle)
+    if state.probing > 0 {
+        s.push("  probing hop ")
+        s.push_u64(state.probing)
+    }
     s
 }
 
-priv fn paint(move state: ScreenState, move result: btrace.engine.TraceResult, clean: bool) -> ScreenState needs { std.sys.Stdio, std.sys.Tty, std.sys.Env, std.os.Libc, btraceroute.rdns.NameSys, btraceroute.asn.AsnLookup } {
-    if state.aborted {
-        if state.started {
-            restore_terminal(state.mode)
-            state.started = false
-        }
-        return state
-    }
-    if !state.started {
-        write_tty(btraceroute.term_gfx.enter_screen())
-        hide_cursor()
-        state.started = true
-    }
-    let ws = stdout_winsize()
-    let width = ws.cols.to_u64()
-    let color = btraceroute.style.color_enabled(state.args)
-    let dns_filled = btraceroute.render_json.with_dns(move result, mut state.dns_cache, !state.args.no_dns)
-    let filled = btraceroute.asn.with_asn(move dns_filled, mut state.asn_cache, state.args.asn)
-    let pulse = pulse_of(state, clean)
-    let out = btraceroute.term_gfx.sync_begin()
-    out.push(btraceroute.term_gfx.home())
-    if state.mode is .Kitty | .Iterm2 {
-        let px = pixel_size(ws)
-        let png = btraceroute.render_pixel.render_png_live(filled, state.args.target, mut state.dns_cache, !state.args.no_dns, pulse, px.0, px.1, state.scroll_x, state.scroll_y)
-        let first = state.prev_lines == 0
-        let rows = if ws.rows > 1 { ws.rows.to_u64() - 1 } else { 1 }
-        let frame = if width == 0 || rows == 0 {
-            if state.mode is .Kitty {
-                btraceroute.term_gfx.kitty_redraw(png, first)
-            } else {
-                btraceroute.term_gfx.iterm2_redraw(png, first)
-            }
-        } else if state.mode is .Kitty {
-            btraceroute.term_gfx.kitty_redraw_fit(png, first, width, rows)
-        } else {
-            btraceroute.term_gfx.iterm2_redraw_fit(png, first, width, rows)
-        }
-        out.push(frame)
-        out.push(btraceroute.term_gfx.sync_end())
-        write_tty(out)
-        state.prev_lines = 1
-        state.last = .Some(filled)
-        return state
-    }
+priv fn frame_options(state: ScreenState, result: btrace.engine.TraceResult, ws: std.sys.Winsize) -> btraceroute.render_graph.Options needs { std.sys.Env, std.sys.Stdio, std.os.Libc } {
     let opt = btraceroute.render_graph.Options.default()
-    opt.ascii = state.mode is .Ascii || state.args.ascii || width < 80
-    opt.color = color
-    opt.width = width
+    // The image font used for iTerm2 only covers Latin text.
+    opt.ascii = state.mode is .Ascii | .Iterm2
+    opt.color = btraceroute.style.color_enabled(state.args)
+    opt.width = ws.cols.to_u64()
+    opt.height = ws.rows.to_u64()
     opt.dns = !state.args.no_dns
-    opt.proto_label = graph_proto_label(filled)
-    opt.pulse_phase = if color { pulse } else { .None }
-    opt.height = if ws.rows > 1 { ws.rows.to_u64() } else { 24 }
+    opt.proto_label = graph_proto_label(result)
+    opt.note = note_text(state)
     opt.scroll = state.scroll_y
-    opt.footer = footer_text(state)
-    let frame = btraceroute.render_graph.render(filled.graph, state.args.target, mut state.dns_cache, opt)
-    let drawn_frame = if frame.ends_with("\n") { frame[0..frame.len() - 1].clone() } else { frame }
-    out.push(drawn_frame)
-    out.push("\u{1b}[J")
-    out.push(btraceroute.term_gfx.sync_end())
-    write_tty(out)
-    state.prev_lines = btraceroute.render_graph.line_count(frame)
-    state.last = .Some(filled)
-    state
+    opt.footer = "q quit"
+    opt.pulse_phase = if state.args.no_pulse { .None } else { .Some(state.pulse_phase) }
+    opt
 }
 
-priv fn draw(move state: ScreenState, move result: btrace.engine.TraceResult, watcher: std.sys.SignalWatcher, clean: bool) -> ScreenState needs { std.sys.Stdio, std.sys.Tty, std.sys.Env, std.sys.Signals, std.os.Libc, btraceroute.rdns.NameSys, btraceroute.asn.AsnLookup } {
-    poll_keys(mut state)
-    if saw_signal(watcher) {
-        state.aborted = true
+priv fn push_rows(mut out: str, g: btraceroute.grid.Grid, color: bool) {
+    for y in 0..g.h {
+        out.push(btraceroute.term_gfx.move_to(0, y))
+        out.push(btraceroute.grid.row_text(g, y, color))
+        out.push(btraceroute.term_gfx.CLEAR_REST)
     }
-    paint(move state, move result, clean)
+}
+
+/// Move the pulse by re-placing one small sprite. The graph picture itself is not sent again.
+priv fn push_beads(mut out: str, plan: btraceroute.layout.Plan, view: btraceroute.render_pixel.View, phase: f64) {
+    out.push(btraceroute.term_gfx.kitty_unplace(btraceroute.term_gfx.BEAD_IMAGE))
+    let half = btraceroute.render_pixel.bead_size(view.cell_h).to_f64() / 2.0
+    let n: u64 = 1
+    for b in btraceroute.render_pixel.beads(plan, view, phase) {
+        if b.x < half || b.y < half {
+            continue
+        }
+        let x = (b.x - half).to_u64()
+        let y = (b.y - half).to_u64()
+        out.push(btraceroute.term_gfx.move_to(x / view.cell_w, y / view.cell_h))
+        out.push(btraceroute.term_gfx.kitty_bead(n, x % view.cell_w, y % view.cell_h))
+        n += 1
+    }
+}
+
+/// Bring the screen up to date. Layout, picture, and text are each redone only when their inputs change.
+priv fn paint(mut state: ScreenState) needs { std.sys.Stdio, std.sys.Tty, std.sys.Env, std.os.Libc, btraceroute.rdns.NameSys, btraceroute.asn.AsnLookup } {
+    if state.aborted || !state.started {
+        return
+    }
+    let ws = stdout_winsize()
+    let cell = cell_size(ws)
+    let pixels = state.mode is .Kitty | .Iterm2
+    let plan_key = "${state.rev} ${ws.cols} ${ws.rows}"
+    if state.shown_plan != plan_key {
+        let .Some(raw) = state.last else {
+            return
+        }
+        let named = btraceroute.render_json.with_dns(raw.clone(), mut state.dns_cache, !state.args.no_dns)
+        let filled = btraceroute.asn.with_asn(move named, mut state.asn_cache, state.args.asn)
+        let opt = frame_options(state, filled, ws)
+        state.plan = .Some(if pixels {
+            btraceroute.render_pixel.plan_for(filled.graph, mut state.dns_cache, opt)
+        } else {
+            btraceroute.render_graph.plan_for(filled.graph, mut state.dns_cache, opt)
+        })
+        state.last = .Some(move filled)
+        state.shown_plan = plan_key.clone()
+    }
+    let .Some(result) = state.last else {
+        return
+    }
+    let .Some(plan) = state.plan else {
+        return
+    }
+    let limit = btraceroute.render_graph.max_scroll(plan, ws.rows.to_u64())
+    if state.scroll_y > limit {
+        state.scroll_y = limit
+    }
+    let opt = frame_options(state, result, ws)
+    let view = btraceroute.render_pixel.View { cols: ws.cols.to_u64(), rows: ws.rows.to_u64(), cell_w: cell.0, cell_h: cell.1, scroll: state.scroll_y }
+    let image_key = "$plan_key ${cell.0} ${cell.1} ${state.scroll_y}"
+    let text_key = "$image_key ${opt.note}"
+    let out = btraceroute.term_gfx.sync_begin()
+    if state.mode is .Kitty {
+        if state.shown_image != image_key {
+            let canvas = btraceroute.render_pixel.paint(plan, view)
+            out.push(btraceroute.term_gfx.home())
+            out.push(btraceroute.term_gfx.kitty_graph(btraceroute.render_pixel.canvas_png(canvas), view.cols, view.rows))
+        }
+        if state.shown_text != text_key {
+            push_rows(mut out, btraceroute.render_graph.draw(plan, btraceroute.render_pixel.LEAD, state.args.target, opt, false), opt.color)
+        }
+        if opt.pulse_phase is .Some(phase) {
+            if state.bead_cell != cell.1 {
+                out.push(btraceroute.term_gfx.kitty_bead_upload(btraceroute.render_pixel.bead_png(cell.1)))
+                state.bead_cell = cell.1
+            }
+            push_beads(mut out, plan, view, phase)
+        }
+    } else if state.mode is .Iterm2 {
+        // One flat image per frame, so skip the pulse and redraw only on change.
+        if state.shown_text != text_key {
+            let canvas = btraceroute.render_pixel.paint(plan, view)
+            btraceroute.render_pixel.paint_text(mut canvas, btraceroute.render_graph.draw(plan, btraceroute.render_pixel.LEAD, state.args.target, opt, false), view.cell_w, view.cell_h)
+            out.push(btraceroute.term_gfx.home())
+            out.push(btraceroute.term_gfx.iterm2_transmit_fit(btraceroute.render_pixel.canvas_png(canvas), view.cols, view.rows))
+        }
+    } else if state.shown_text != text_key || (opt.color && opt.pulse_phase is .Some(_)) {
+        push_rows(mut out, btraceroute.render_graph.draw(plan, btraceroute.render_graph.LEAD, state.args.target, opt, true), opt.color)
+    }
+    out.push(btraceroute.term_gfx.sync_end())
+    state.shown_image = image_key
+    state.shown_text = text_key
+    write_tty(out)
 }
 
 priv fn advance_pulse(phase: f64) -> f64 {
-    let next = phase + 0.11
+    let next = phase + 0.06
     if next >= 1.0 { next - 1.0 } else { next }
 }
 
@@ -414,49 +441,57 @@ pub fn start(state: Shared<Mutex<ScreenState>>) needs { std.os.Libc } {
     }
 }
 
-/// Start the next live probe cycle and keep recording GIF frames only on the first pass.
+/// Start the next live probe cycle.
 pub fn next_cycle(state: Shared<Mutex<ScreenState>>) {
     Shared.with_mutex(state) { mut screen =>
         screen.cycle = screen.cycle + 1
-        if screen.cycle > 1 {
-            screen.record_snaps = false
-        }
     }
+}
+
+/// Show the finished pass. Later passes stay off screen until they are complete.
+pub fn commit(state: Shared<Mutex<ScreenState>>, move result: btrace.engine.TraceResult) {
+    Shared.with_mutex(state) { mut screen =>
+        screen.last = .Some(result.clone())
+        screen.rev = screen.rev + 1
+        screen.probing = 0
+    }
+}
+
+priv fn poll(mut state: ScreenState, watcher: std.sys.SignalWatcher) needs { std.sys.Signals, std.os.Libc } {
+    poll_keys(mut state)
+    if saw_signal(watcher) {
+        state.aborted = true
+    }
+}
+
+priv fn animate(mut state: ScreenState) needs { std.sys.Stdio, std.sys.Tty, std.sys.Env, std.os.Libc, btraceroute.rdns.NameSys, btraceroute.asn.AsnLookup } {
+    state.pulse_phase = advance_pulse(state.pulse_phase)
+    paint(mut state)
 }
 
 /// Live in-place graph redraws driven by engine progress.
 pub layer Screen.Live(state: Shared<Mutex<ScreenState>>, watcher: std.sys.SignalWatcher): btrace.engine.TraceProgress needs { std.sys.Stdio, std.sys.Tty, std.sys.Env, std.sys.Signals, std.os.Libc, btraceroute.rdns.NameSys, btraceroute.asn.AsnLookup } {
     fn hop_done(move result: btrace.engine.TraceResult) {
         Shared.with_mutex(state) { mut screen =>
-            if screen.record_snaps && screen.args.export_gif.len() > 0 {
-                screen.snaps.push(result.clone())
+            poll(mut screen, watcher)
+            screen.probing = result.hops.len() + result.config.first_ttl.to_u64()
+            if screen.cycle == 1 {
+                screen.last = .Some(result.clone())
+                screen.rev = screen.rev + 1
             }
-            screen.last = .Some(result.clone())
-            screen.pulse_phase = advance_pulse(screen.pulse_phase)
-            screen = draw(screen.clone(), move result, watcher, false)
+            paint(mut screen)
         }
     }
     fn cancelled() -> bool {
         Shared.with_mutex(state) { mut screen =>
-            poll_keys(mut screen)
-            if saw_signal(watcher) {
-                screen.aborted = true
-            }
+            poll(mut screen, watcher)
             screen.aborted
         }
     }
     fn tick() {
         Shared.with_mutex(state) { mut screen =>
-            poll_keys(mut screen)
-            if screen.aborted {
-                return
-            }
-            if screen.last is .Some(prev) {
-                if !screen.args.no_pulse {
-                    screen.pulse_phase = advance_pulse(screen.pulse_phase)
-                }
-                screen = draw(screen.clone(), prev.clone(), watcher, false)
-            }
+            poll(mut screen, watcher)
+            animate(mut screen)
         }
     }
 }
@@ -472,7 +507,6 @@ pub fn screen_shared(move args: btraceroute.cli.Args, dest: btrace.model.Ip) -> 
     let probe = btraceroute.term_gfx.probe_from_env(args, tty)
     let mode = btraceroute.term_gfx.resolve(probe)
     Shared.new_mutex(ScreenState {
-        prev_lines: 0,
         args,
         dest,
         started: false,
@@ -480,23 +514,20 @@ pub fn screen_shared(move args: btraceroute.cli.Args, dest: btrace.model.Ip) -> 
         mode,
         pulse_phase: 0.0,
         last: .None,
-        snaps: [],
+        plan: .None,
+        rev: 0,
+        shown_plan: "",
+        shown_image: "",
+        shown_text: "",
+        bead_cell: 0,
         asn_cache: btraceroute.asn.Cache.new(),
         dns_cache: btraceroute.rdns.Cache.new(),
-        scroll_x: 0,
         scroll_y: 0,
         cycle: 1,
-        record_snaps: true,
+        probing: 0,
         input_on: false,
         saved_mode: .None,
     })
-}
-
-/// Copy GIF snapshots recorded during a live trace.
-pub fn take_snaps(state: Shared<Mutex<ScreenState>>) -> Vec<btrace.engine.TraceResult> {
-    Shared.with_mutex(state) { screen =>
-        screen.snaps.clone()
-    }
 }
 
 /// Keep painting the last graph until `hold_ns` elapses or the user quits.
@@ -504,19 +535,11 @@ pub fn hold(state: Shared<Mutex<ScreenState>>, watcher: std.sys.SignalWatcher, h
     let deadline = std.sys.Clock.now() + hold_ns
     loop {
         let stop = Shared.with_mutex(state) { mut screen =>
-            poll_keys(mut screen)
-            if saw_signal(watcher) {
-                screen.aborted = true
-            }
+            poll(mut screen, watcher)
             if screen.aborted {
                 return true
             }
-            if screen.last is .Some(prev) {
-                if !screen.args.no_pulse {
-                    screen.pulse_phase = advance_pulse(screen.pulse_phase)
-                }
-                screen = paint(screen.clone(), prev.clone(), false)
-            }
+            animate(mut screen)
             false
         }
         if stop || std.sys.Clock.now() >= deadline {
@@ -526,12 +549,22 @@ pub fn hold(state: Shared<Mutex<ScreenState>>, watcher: std.sys.SignalWatcher, h
     }
 }
 
-/// Restore the terminal, keep the last live frame, and drop screen state.
-pub fn finish(move state: Shared<Mutex<ScreenState>>) needs { std.sys.Stdio, std.sys.Tty, std.sys.Env, std.os.Libc, btraceroute.rdns.NameSys, btraceroute.asn.AsnLookup } {
-    Shared.with_mutex(state) { mut screen =>
-        if screen.started && !screen.aborted && screen.last is .Some(prev) {
-            screen = paint(screen.clone(), prev.clone(), true)
+/// Restore the terminal, print the last graph into the normal screen, and drop screen state.
+pub fn finish(move state: Shared<Mutex<ScreenState>>) needs { std.sys.Stdio, std.sys.Tty, std.sys.Env, std.os.Libc, btraceroute.rdns.NameSys } {
+    let keep = Shared.with_mutex(state) { mut screen =>
+        let .Some(result) = screen.last else {
+            return ""
         }
+        let ws = stdout_winsize()
+        let opt = frame_options(screen, result, ws)
+        opt.ascii = screen.mode is .Ascii
+        opt.height = 0
+        opt.scroll = 0
+        opt.footer = ""
+        opt.note = ""
+        opt.pulse_phase = .None
+        btraceroute.render_graph.render(result.graph, screen.args.target, mut screen.dns_cache, opt)
     }
     release_screen(move state)
+    write_tty(keep)
 }

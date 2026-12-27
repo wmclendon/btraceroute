@@ -1,0 +1,76 @@
+# Checks, tests, packages, and runs btraceroute. release.yml calls this too, so every pull
+# request exercises the same build that a release publishes.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # A newer push to a pull request replaces the older run. Runs on main and tags finish.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            os: ubuntu-24.04
+          - platform: macos-arm64
+            os: macos-15
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Installs the version pinned by `toolchain` in workspace.blood.
+      - uses: anomalyco/blood/.github/actions/setup-blood@427981f4d5a53da52eaa1f70b75170bd23c2de46 # v0.0.25
+        with:
+          cache: "false"
+
+      - name: Install musl for the static Linux build
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq musl-dev
+
+      - run: blood check
+      - run: blood lint
+      - run: blood test --all-reaching
+      - name: Build and package
+        run: scripts/package.sh
+
+      # Unit tests use scripted probes. These steps send real ones, which needs root.
+      - name: Trace loopback
+        run: |
+          sudo ./bin/btraceroute -n --json 127.0.0.1 | tee trace.json
+          jq -e '.reached' trace.json
+      - name: Live graph on loopback
+        run: sudo python3 lab/live-smoke.py ./bin/btraceroute 127.0.0.1
+      - name: Trace an IPv4 ECMP diamond
+        if: runner.os == 'Linux'
+        run: sudo lab/ecmp-netns.sh
+      - name: Trace an IPv6 ECMP diamond
+        if: runner.os == 'Linux'
+        run: sudo lab/ecmp-netns-v6.sh
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: btraceroute-${{ matrix.platform }}
+          path: |
+            dist/*.tar.gz
+            dist/*.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 14

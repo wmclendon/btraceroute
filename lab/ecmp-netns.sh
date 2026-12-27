@@ -122,3 +122,10 @@ echo "=== btraceroute --flows 6 --json ==="
 ip netns exec "$NS_SRC" "$BIN" --flows 6 --probes 3 --wait 500 --max-ttl 8 -n --json 10.9.0.1
 echo "=== btraceroute --proto tcp --flows 6 ==="
 ip netns exec "$NS_SRC" "$BIN" --proto tcp -p 80 --flows 6 --probes 3 --wait 500 --max-ttl 8 -n --plain 10.9.0.1
+# Six flows can all hash onto one next-hop by chance. Sixteen practically never do.
+echo "=== both ECMP branches are found ==="
+ip netns exec "$NS_SRC" "$BIN" --flows 16 --probes 1 --wait 500 --max-ttl 8 -n --json 10.9.0.1 |
+    jq -e '.reached and (.graph.branches | length > 0) and (.graph.merges | length > 0)
+        and ([.graph.nodes[].hostname] | contains(["10.2.0.2", "10.3.0.2", "10.9.0.1"]))'
+echo "=== live graph ==="
+ip netns exec "$NS_SRC" python3 "$ROOT/lab/live-smoke.py" "$BIN" 10.9.0.1

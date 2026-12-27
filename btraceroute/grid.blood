@@ -1,0 +1,96 @@
+namespace btraceroute.grid
+
+/// One terminal cell.
+@derive(Copy)
+pub struct Cell {
+    pub code: u32
+    pub tone: btraceroute.layout.Tone
+    pub strong: bool
+}
+
+/// Styled character grid with clipped writes.
+pub struct Grid {
+    pub w: u64
+    pub h: u64
+    pub cells: Vec<Cell>
+}
+
+/// Blank grid of `w`×`h` cells.
+pub fn Grid.new(w: u64, h: u64) -> Grid {
+    Grid { w, h, cells: Vec.filled(w * h, Cell { code: 32, tone: .Ash, strong: false }) }
+}
+
+/// Write one character. Positions outside the grid are ignored.
+pub fn set(mut g: Grid, x: i64, y: i64, cell: Cell) {
+    if x < 0 || y < 0 || x.to_u64() >= g.w || y.to_u64() >= g.h {
+        return
+    }
+    g.cells[y.to_u64() * g.w + x.to_u64()] = cell
+}
+
+/// Write `text` from `(x, y)` and return the column after it.
+pub fn put(mut g: Grid, x: i64, y: i64, text: str, tone: btraceroute.layout.Tone, strong: bool) -> i64 {
+    let at: u64 = 0
+    let col = x
+    while at < text.len() {
+        let next = btraceroute.font.next_code(text, at)
+        // Hostnames come from the network: never let one move the cursor.
+        let code: u32 = if next.0 < 32 || (next.0 >= 127 && next.0 < 160) { 63 } else { next.0 }
+        set(mut g, col, y, Cell { code, tone, strong })
+        at = next.1
+        col += 1
+    }
+    col
+}
+
+/// ANSI foreground for `tone`.
+pub fn tone_code(tone: btraceroute.layout.Tone) -> str {
+    match tone {
+        .Bone => btraceroute.style.BONE,
+        .Ash => btraceroute.style.ASH,
+        .Ember => btraceroute.style.EMBER,
+        .Crimson => btraceroute.style.CRIMSON,
+        .Scarlet => btraceroute.style.SCARLET,
+        .Blood => btraceroute.style.BLOOD,
+    }
+}
+
+/// Serialize one row without trailing blanks.
+pub fn row_text(g: Grid, y: u64, color: bool) -> str {
+    let end = g.w
+    while end > 0 && g.cells[y * g.w + end - 1].code == 32 {
+        end -= 1
+    }
+    let s = ""
+    let open = false
+    let last = Cell { code: 32, tone: .Ash, strong: false }
+    for x in 0..end {
+        let c = g.cells[y * g.w + x]
+        if color && c.code != 32 && (!open || c.tone != last.tone || c.strong != last.strong) {
+            if open {
+                s.push(btraceroute.style.RESET)
+            }
+            s.push(tone_code(c.tone))
+            if c.strong {
+                s.push(btraceroute.style.BOLD)
+            }
+            open = true
+            last = c
+        }
+        std.text.push_scalar(mut s, c.code)
+    }
+    if open {
+        s.push(btraceroute.style.RESET)
+    }
+    s
+}
+
+/// Serialize the grid, one line per row.
+pub fn to_text(g: Grid, color: bool) -> str {
+    let s = ""
+    for y in 0..g.h {
+        s.push(row_text(g, y, color))
+        s.push("\n")
+    }
+    s
+}

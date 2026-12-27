@@ -115,6 +115,13 @@ ip netns exec "$NS_SRC" ping -6 -c 2 -W 1 fd00:9::1
 echo "=== btraceroute -6 --flows 6 ==="
 ip netns exec "$NS_SRC" "$BIN" -6 --flows 6 --probes 3 --wait 500 --max-ttl 8 -n --plain fd00:9::1
 echo "=== btraceroute -6 --flows 6 --json ==="
-ip netns exec "$NS_SRC" "$BIN" -6 --flows 6 --probes 3 --wait 500 --max-ttl 8 -n --json fd00:9::1 | head -40
+ip netns exec "$NS_SRC" "$BIN" -6 --flows 6 --probes 3 --wait 500 --max-ttl 8 -n --json fd00:9::1
 echo "=== btraceroute -6 --proto tcp --flows 6 ==="
 ip netns exec "$NS_SRC" "$BIN" -6 --proto tcp -p 80 --flows 6 --probes 3 --wait 500 --max-ttl 8 -n --plain fd00:9::1
+# Six flows can all hash onto one next-hop by chance. Sixteen practically never do.
+echo "=== both ECMP branches are found ==="
+ip netns exec "$NS_SRC" "$BIN" -6 --flows 16 --probes 1 --wait 500 --max-ttl 8 -n --json fd00:9::1 |
+    jq -e '.reached and (.graph.branches | length > 0) and (.graph.merges | length > 0)
+        and ([.graph.nodes[].hostname] | contains(["fd00:2::2", "fd00:3::2", "fd00:9::1"]))'
+echo "=== live graph ==="
+ip netns exec "$NS_SRC" python3 "$ROOT/lab/live-smoke.py" "$BIN" fd00:9::1

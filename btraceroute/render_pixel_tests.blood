@@ -1,319 +1,130 @@
 namespace btraceroute.render_pixel
 
-priv fn hop(ttl: u8, addr: btrace.model.Ip, kind: btrace.model.HopKind) -> btrace.probe_io.ScriptHop {
-    btrace.probe_io.ScriptHop { ttl, addr, rtt_ns: 1_000_000, kind, code: 0, drop_mask: 0 }
+priv fn mark(loss: f64) -> btraceroute.layout.Mark {
+    btraceroute.layout.Mark { tone: .Crimson, loss_pct: loss, source: false, dest: false }
 }
 
-priv fn flow_hop(ttl: u8, flow_id: u64, addr: btrace.model.Ip, kind: btrace.model.HopKind, drop_mask: u64, rtt_ns: u64) -> btrace.probe_io.ScriptHop {
-    btrace.probe_io.ScriptHop { ttl, addr, rtt_ns, kind, code: 0, drop_mask, flow_id, any_flow: false }
-}
-
-priv fn v6(text: str) -> btrace.model.Ip {
-    btrace.model.parse_ip(text) ?? btrace.model.unspecified()
-}
-
-priv fn png_magic(bytes: Vec<u8>) -> bool {
-    bytes.len() >= 8 && bytes[0] == 0x89 && bytes[1] == 'P' && bytes[2] == 'N' && bytes[3] == 'G' && bytes[4] == '\r' && bytes[5] == '\n' && bytes[6] == 0x1a && bytes[7] == '\n'
-}
-
-test "blood-drop SDF fill level: 0% is crimson, 50% is half, 100% is empty" {
-    let full = drop_preview(0.0)
-    let half = drop_preview(50.0)
-    let empty = drop_preview(100.0)
-    let full_n = count_fill_pixels(full, 140)
-    let half_n = count_fill_pixels(half, 140)
-    let empty_n = count_fill_pixels(empty, 140)
-    assert full_n > 80
-    assert half_n > 20
-    assert half_n < full_n
-    assert empty_n < half_n
-    // Lower bulb of a full drop is crimson; the same pixel on an empty drop is dark.
-    let full_px = pixel_at(full, 32, 48)
-    let empty_px = pixel_at(empty, 32, 48)
-    assert full_px.0 > 140
-    assert empty_px.0 < 80
-    // Upper interior of a 50% drop stays dark while the lower bulb is filled.
-    let half_top = pixel_at(half, 32, 28)
-    let half_bot = pixel_at(half, 32, 50)
-    assert half_bot.0 > half_top.0
-}
-
-test "PNG encoding writes a valid PNG header" {
-    let hops: Vec<btrace.probe_io.ScriptHop> = []
-    hops.push(hop(1, btrace.model.ipv4(0x0a000001), .TimeExceeded))
-    hops.push(hop(2, btrace.model.ipv4(0x0a000401), .Destination))
-    let topo = btrace.probe_io.Topology { src: btrace.model.ipv4(0x0a000002), hops }
-    let cfg = btrace.model.Config.default()
-    cfg.flows = 1
-    cfg.max_ttl = 4
-    cfg.probes = 1
-    cfg.wait_ns = 1_000_000
-    provide { std.sys.Clock.Live, btrace.probe_io.ProbeIo.Fake(btrace.probe_io.fake_shared(topo, .Udp, btrace.model.ipv4(0x0a000401))), btraceroute.rdns.NameSys } {
-        let result = btrace.engine.trace_flows(btrace.model.ipv4(0x0a000401), cfg)?
-        let cache = btraceroute.rdns.Cache.new()
-        let png = render_png(result, "png.test", mut cache, false)
-        assert png_magic(png)
-        assert png.len() > 64
+/// A two-way fan: source row, two routers, then the merge.
+priv fn fan() -> btraceroute.layout.Plan {
+    let items: Vec<btraceroute.layout.Item> = []
+    let spots: Vec<(u64, u64)> = [(20, 0), (10, 1), (30, 1), (20, 2)]
+    for at in spots {
+        items.push(btraceroute.layout.Item { node: items.len(), mark: mark(0.0), row: at.1, x: at.0, width: 4, lines: [] })
     }
-}
-
-test "IPv4 ECMP diamond PNG includes branches without a panic" {
-    let hops: Vec<btrace.probe_io.ScriptHop> = []
-    hops.push(hop(1, btrace.model.ipv4(0x0a000001), .TimeExceeded))
-    hops.push(flow_hop(2, 0, btrace.model.ipv4(0x0a000101), .TimeExceeded, 0, 2_000_000))
-    hops.push(flow_hop(2, 1, btrace.model.ipv4(0x0a000201), .TimeExceeded, 0b01, 8_000_000))
-    hops.push(flow_hop(2, 2, btrace.model.unspecified(), .Silent, 0xffff, 0))
-    hops.push(hop(3, btrace.model.ipv4(0x0a000301), .TimeExceeded))
-    hops.push(hop(4, btrace.model.ipv4(0x0a000401), .TimeExceeded))
-    hops.push(hop(5, btrace.model.ipv4(0x0a000501), .Destination))
-    let topo = btrace.probe_io.Topology { src: btrace.model.ipv4(0x0a000002), hops }
-    let cfg = btrace.model.Config.default()
-    cfg.flows = 3
-    cfg.max_ttl = 6
-    cfg.probes = 2
-    cfg.wait_ns = 1_000_000
-    provide { std.sys.Clock.Live, btrace.probe_io.ProbeIo.Fake(btrace.probe_io.fake_shared(topo, .Udp, btrace.model.ipv4(0x0a000501))), btraceroute.rdns.NameSys } {
-        let result = btrace.engine.trace_flows(btrace.model.ipv4(0x0a000501), cfg)?
-        let cache = btraceroute.rdns.Cache.new()
-        let canvas = render_canvas(result, "ecmp.test", mut cache, false)
-        assert canvas.w >= 720
-        assert canvas.h >= 400
-        let png = canvas_png(canvas)
-        assert png_magic(png)
+    let links: Vec<btraceroute.layout.Link> = []
+    let pairs: Vec<(u64, u64)> = [(0, 1), (0, 2), (1, 3), (2, 3)]
+    for ends in pairs {
+        links.push(btraceroute.layout.Link { from: ends.0, to: ends.1, flows: 1, loss_pct: 0.0, track: 0 })
     }
+    let rows: Vec<btraceroute.layout.Row> = [
+        btraceroute.layout.Row { items: [0], y: 0, h: 2, hop: "1", gap: 2, tracks: 1 },
+        btraceroute.layout.Row { items: [1, 2], y: 4, h: 2, hop: "2", gap: 2, tracks: 1 },
+        btraceroute.layout.Row { items: [3], y: 8, h: 2, hop: "3", gap: 0, tracks: 0 },
+    ]
+    btraceroute.layout.Plan { items, rows, links, x: 2, w: 38, h: 10 }
 }
 
-test "IPv6 ECMP diamond PNG stays large enough for long addresses" {
-    let hops: Vec<btrace.probe_io.ScriptHop> = []
-    hops.push(hop(1, v6("2001:db8:1::1"), .TimeExceeded))
-    hops.push(flow_hop(2, 0, v6("2001:db8:2::1"), .TimeExceeded, 0, 2_000_000))
-    hops.push(flow_hop(2, 1, v6("2001:db8:3::1"), .TimeExceeded, 0, 3_000_000))
-    hops.push(hop(3, v6("2001:db8:9::1"), .Destination))
-    let topo = btrace.probe_io.Topology { src: v6("2001:db8:1::2"), hops }
-    let cfg = btrace.model.Config.default()
-    cfg.flows = 2
-    cfg.max_ttl = 6
-    cfg.probes = 1
-    cfg.wait_ns = 1_000_000
-    provide { std.sys.Clock.Live, btrace.probe_io.ProbeIo.Fake(btrace.probe_io.fake_shared(topo, .Udp, v6("2001:db8:9::1"))), btraceroute.rdns.NameSys } {
-        let result = btrace.engine.trace_flows(v6("2001:db8:9::1"), cfg)?
-        let cache = btraceroute.rdns.Cache.new()
-        let canvas = render_canvas(result, "v6.diamond", mut cache, false)
-        assert canvas.w >= 720
-        let png = canvas_png(canvas)
-        assert png_magic(png)
-    }
+priv fn view(scroll: u64) -> View {
+    View { cols: 48, rows: 16, cell_w: 8, cell_h: 17, scroll }
 }
 
-priv fn pulse_centroid(canvas: Canvas, other: Canvas) -> (f64, f64, u64) {
-    loop (y: u64 = 0, sx: f64 = 0.0, sy: f64 = 0.0, n: u64 = 0) {
-        if y >= canvas.h || y >= other.h {
-            break (if n == 0 { 0.0 } else { sx / n.to_f64() }, if n == 0 { 0.0 } else { sy / n.to_f64() }, n)
-        }
-        let row = loop (x: u64 = 0, rx: f64 = sx, ry: f64 = sy, rn: u64 = n) {
-            if x >= canvas.w || x >= other.w {
-                break (rx, ry, rn)
+priv fn is_red(px: (u8, u8, u8)) -> bool {
+    px.0 > 90 && px.0.to_u64() > px.1.to_u64() * 2
+}
+
+test "drop fill follows the share of answered probes" {
+    let counts: Vec<u64> = []
+    for loss in [0.0f64, 50.0, 100.0] {
+        let c = blank(64, 72, surface())
+        draw_drop(mut c, 32.0, 36.0, 1.0, mark(loss))
+        let n: u64 = 0
+        for y in 0..72 {
+            for x in 0..64 {
+                if pixel_at(c, x, y).0 > 150 {
+                    n += 1
+                }
             }
-            let a = pixel_at(canvas, x, y)
-            let b = pixel_at(other, x, y)
-            let dr = if a.0 > b.0 { a.0 - b.0 } else { b.0 - a.0 }
-            let bright = a.0 > 180 && a.0 > a.1 && a.0 > a.2
-            if dr > 24 && bright {
-                continue(x + 1, rx + x.to_f64(), ry + y.to_f64(), rn + 1)
+        }
+        counts.push(n)
+    }
+    assert counts[0] > counts[1] + 100
+    assert counts[1] > counts[2] + 100
+}
+
+test "a long shallow artery is one unbroken stroke" {
+    let c = blank(600, 60, surface())
+    stroke(mut c, Artery { xa: 10.0, xb: 590.0, top: 0.0, bend0: 10.0, bend1: 50.0, bottom: 60.0 }, 1.2, artery_rgb(.Crimson), false)
+    for x in 12..588 {
+        let hit = false
+        for y in 0..60 {
+            if is_red(pixel_at(c, x, y)) {
+                hit = true
             }
-            continue(x + 1, rx, ry, rn)
         }
-        continue(y + 1, row.0, row.1, row.2)
+        assert hit
     }
 }
 
-test "pulse_phase moves bright artery beads without covering hop badges" {
-    let hops: Vec<btrace.probe_io.ScriptHop> = []
-    hops.push(hop(1, btrace.model.ipv4(0x0a000001), .TimeExceeded))
-    hops.push(hop(2, btrace.model.ipv4(0x0a000401), .Destination))
-    let topo = btrace.probe_io.Topology { src: btrace.model.ipv4(0x0a000002), hops }
-    let cfg = btrace.model.Config.default()
-    cfg.flows = 1
-    cfg.max_ttl = 4
-    cfg.probes = 1
-    cfg.wait_ns = 1_000_000
-    provide { std.sys.Clock.Live, btrace.probe_io.ProbeIo.Fake(btrace.probe_io.fake_shared(topo, .Udp, btrace.model.ipv4(0x0a000401))), btraceroute.rdns.NameSys } {
-        let result = btrace.engine.trace_flows(btrace.model.ipv4(0x0a000401), cfg)?
-        let cache = btraceroute.rdns.Cache.new()
-        let still = render_canvas_pulse(result, "pulse.test", mut cache, false, .None)
-        let early = render_canvas_pulse(result, "pulse.test", mut cache, false, .Some(0.25))
-        let late = render_canvas_pulse(result, "pulse.test", mut cache, false, .Some(0.75))
-        let c0 = pulse_centroid(early, still)
-        let c1 = pulse_centroid(late, still)
-        assert c0.2 > 8
-        assert c1.2 > 8
-        assert c1.1 > c0.1
-        // Badge near the first artery midpoint stays a dark card, not a pulse bead.
-        let mid_y = still.h / 2
-        let badge = pixel_at(still, 80, mid_y)
-        let pulsed = pixel_at(early, 80, mid_y)
-        assert badge.0 < 80 || pulsed.0 < 200
-        assert still.w == early.w && still.h == late.h
+test "arteries join the drops and leave label cells clear" {
+    let c = paint(fan(), view(0))
+    assert c.w == 48 * 8 && c.h == 16 * 17
+    // Straight run below the first drop, two lines under the header.
+    assert is_red(pixel_at(c, 20 * 8 + 4, 3 * 17 + 14))
+    // Text columns of the left router, title and statistics lines.
+    for x in 13 * 8..17 * 8 {
+        for y in 6 * 17..8 * 17 {
+            assert !is_red(pixel_at(c, x, y))
+        }
     }
 }
 
-priv fn count_drawn_pixels(canvas: Canvas, x0: u64, x1: u64) -> u64 {
-    let y0 = 44
-    let y1 = if canvas.h > 28 { canvas.h - 28 } else { canvas.h }
-    loop (y: u64 = y0, n: u64 = 0) {
-        if y >= y1 {
-            break n
-        }
-        let row = loop (x: u64 = x0, rn: u64 = n) {
-            if x >= x1 || x >= canvas.w {
-                break rn
+test "beads ride the arteries, move down with the phase, and stay in the body" {
+    let early = beads(fan(), view(0), 0.32)
+    let late = beads(fan(), view(0), 0.75)
+    assert early.len() == 2
+    assert late.len() == 2
+    assert early[0].y < late[0].y
+    let c = paint(fan(), view(0))
+    for b in early {
+        assert is_red(pixel_at(c, b.x.to_u64(), b.y.to_u64()))
+    }
+    for b in beads(fan(), View { cols: 48, rows: 9, cell_w: 8, cell_h: 17, scroll: 0 }, 0.75) {
+        assert b.y < 7.0 * 17.0
+    }
+}
+
+test "PNG frames are well formed and small" {
+    let c = paint(fan(), view(0))
+    let png = canvas_png(c)
+    let magic: Vec<u8> = [0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n']
+    for i in 0..8 {
+        assert png[i] == magic[i]
+    }
+    assert png.len() < c.pixels.len() / 8
+    let sprite = bead_png(34)
+    assert sprite[1] == 'P'
+    // Colour type 6: the sprite needs alpha to glow over the arteries.
+    assert sprite[25] == 6
+}
+
+test "built-in font text lands in its own cells" {
+    let c = blank(80, 34, surface())
+    let g = btraceroute.grid.Grid.new(10, 2)
+    let _ = btraceroute.grid.put(mut g, 3, 1, "H", .Bone, false)
+    paint_text(mut c, g, 8, 17)
+    let inside: u64 = 0
+    let outside: u64 = 0
+    for y in 0..34 {
+        for x in 0..80 {
+            if pixel_at(c, x, y).1 > 150 {
+                if y >= 17 && x >= 24 && x < 33 {
+                    inside += 1
+                } else {
+                    outside += 1
+                }
             }
-            let px = pixel_at(canvas, x, y)
-            let drawn = px.0 != 0x11 || px.1 != 0x0d || px.2 != 0x0f
-            continue(x + 1, if drawn { rn + 1 } else { rn })
         }
-        continue(y + 1, row)
     }
-}
-
-test "live diamond keeps the rightmost silent hop inside the viewport" {
-    let hops: Vec<btrace.probe_io.ScriptHop> = []
-    hops.push(hop(1, btrace.model.ipv4(0x0a000001), .TimeExceeded))
-    hops.push(flow_hop(2, 0, btrace.model.ipv4(0x0a000101), .TimeExceeded, 0, 2_000_000))
-    hops.push(flow_hop(2, 1, btrace.model.ipv4(0x0a000201), .TimeExceeded, 0b01, 8_000_000))
-    hops.push(flow_hop(2, 2, btrace.model.unspecified(), .Silent, 0xffff, 0))
-    hops.push(hop(3, btrace.model.ipv4(0x0a000301), .TimeExceeded))
-    hops.push(hop(4, btrace.model.ipv4(0x0a000401), .TimeExceeded))
-    hops.push(hop(5, btrace.model.ipv4(0x0a000501), .Destination))
-    let topo = btrace.probe_io.Topology { src: btrace.model.ipv4(0x0a000002), hops }
-    let cfg = btrace.model.Config.default()
-    cfg.flows = 3
-    cfg.max_ttl = 6
-    cfg.probes = 2
-    cfg.wait_ns = 1_000_000
-    provide { std.sys.Clock.Live, btrace.probe_io.ProbeIo.Fake(btrace.probe_io.fake_shared(topo, .Udp, btrace.model.ipv4(0x0a000501))), btraceroute.rdns.NameSys } {
-        let result = btrace.engine.trace_flows(btrace.model.ipv4(0x0a000501), cfg)?
-        let cache = btraceroute.rdns.Cache.new()
-        let snap = render_canvas(result, "ecmp diamond", mut cache, false)
-        assert snap.w >= 1136
-        let live = render_canvas_live(result, "ecmp diamond", mut cache, false, .None, 800, 480, 0, 0)
-        assert live.w == 800
-        assert live.h == 480
-        let right = count_drawn_pixels(live, 720, 800)
-        assert right > 40
-        let png = canvas_png(live)
-        assert png_magic(png)
-    }
-}
-
-test "live canvas fits a wide ECMP graph into the terminal viewport" {
-    let hops: Vec<btrace.probe_io.ScriptHop> = []
-    hops.push(hop(1, btrace.model.ipv4(0x0a000001), .TimeExceeded))
-    hops.push(flow_hop(2, 0, btrace.model.ipv4(0x0a000101), .TimeExceeded, 0, 2_000_000))
-    hops.push(flow_hop(2, 1, btrace.model.ipv4(0x0a000201), .TimeExceeded, 0, 2_000_000))
-    hops.push(flow_hop(2, 2, btrace.model.ipv4(0x0a000301), .TimeExceeded, 0, 2_000_000))
-    hops.push(hop(3, btrace.model.ipv4(0x0a000401), .Destination))
-    let topo = btrace.probe_io.Topology { src: btrace.model.ipv4(0x0a000002), hops }
-    let cfg = btrace.model.Config.default()
-    cfg.flows = 3
-    cfg.max_ttl = 6
-    cfg.probes = 1
-    cfg.wait_ns = 1_000_000
-    provide { std.sys.Clock.Live, btrace.probe_io.ProbeIo.Fake(btrace.probe_io.fake_shared(topo, .Udp, btrace.model.ipv4(0x0a000401))), btraceroute.rdns.NameSys } {
-        let result = btrace.engine.trace_flows(btrace.model.ipv4(0x0a000401), cfg)?
-        let cache = btraceroute.rdns.Cache.new()
-        let live = render_canvas_live(result, "live.test", mut cache, false, .Some(0.2), 640, 360, 0, 0)
-        assert live.w == 640
-        assert live.h == 360
-        let png = canvas_png(live)
-        assert png_magic(png)
-        let scrolled = render_canvas_live(result, "live.test", mut cache, false, .None, 640, 360, 0, 80)
-        assert scrolled.w == 640
-        assert scrolled.h == 360
-        let layout = Layout.live(result.graph, 640, 360)
-        let full = canvas_size_with(result.graph, layout)
-        assert full.0 <= 640 || layout.lane == 56
-        let right = count_drawn_pixels(live, 600, 640)
-        assert right > 8
-    }
-}
-
-test "live six-flow row keeps the last hop card inside the frame" {
-    let hops: Vec<btrace.probe_io.ScriptHop> = []
-    hops.push(hop(1, btrace.model.ipv4(0xc0a80101), .TimeExceeded))
-    hops.push(flow_hop(2, 0, btrace.model.ipv4(0x0a1c1013), .TimeExceeded, 0, 9_000_000))
-    hops.push(flow_hop(2, 1, btrace.model.ipv4(0x0a1c1013), .TimeExceeded, 0, 9_000_000))
-    hops.push(flow_hop(2, 2, btrace.model.ipv4(0x0a1c1013), .TimeExceeded, 0, 9_000_000))
-    hops.push(flow_hop(2, 3, btrace.model.ipv4(0x0a1c1062), .TimeExceeded, 0, 9_000_000))
-    hops.push(flow_hop(2, 4, btrace.model.ipv4(0x0a1c1062), .TimeExceeded, 0, 9_000_000))
-    hops.push(flow_hop(2, 5, btrace.model.ipv4(0x0a1c1062), .TimeExceeded, 0, 9_000_000))
-    hops.push(flow_hop(3, 0, btrace.model.ipv4(0x01010101), .TimeExceeded, 0, 9_000_000))
-    hops.push(flow_hop(3, 1, btrace.model.ipv4(0x01010102), .TimeExceeded, 0, 9_000_000))
-    hops.push(flow_hop(3, 2, btrace.model.ipv4(0x01010103), .TimeExceeded, 0, 9_000_000))
-    hops.push(flow_hop(3, 3, btrace.model.ipv4(0x01010104), .TimeExceeded, 0, 9_000_000))
-    hops.push(flow_hop(3, 4, btrace.model.ipv4(0x01010105), .TimeExceeded, 0, 9_000_000))
-    hops.push(flow_hop(3, 5, btrace.model.ipv4(0x01010106), .TimeExceeded, 0, 9_000_000))
-    hops.push(hop(4, btrace.model.ipv4(0x01010101), .Destination))
-    let topo = btrace.probe_io.Topology { src: btrace.model.ipv4(0xc0a80102), hops }
-    let cfg = btrace.model.Config.default()
-    cfg.flows = 6
-    cfg.max_ttl = 6
-    cfg.probes = 1
-    cfg.wait_ns = 1_000_000
-    provide { std.sys.Clock.Live, btrace.probe_io.ProbeIo.Fake(btrace.probe_io.fake_shared(topo, .Udp, btrace.model.ipv4(0x01010101))), btraceroute.rdns.NameSys } {
-        let result = btrace.engine.trace_flows(btrace.model.ipv4(0x01010101), cfg)?
-        let cache = btraceroute.rdns.Cache.new()
-        let snap = render_canvas(result, "1.1.1.1", mut cache, false)
-        assert snap.w >= 2216
-        let live = render_canvas_live(result, "1.1.1.1", mut cache, false, .None, 1200, 700, 0, 0)
-        assert live.w == 1200
-        assert live.h == 700
-        let png = canvas_png(live)
-        assert png_magic(png)
-        let edge = count_drawn_pixels(live, 1192, 1200)
-        assert edge < 40
-        let last = count_drawn_pixels(live, 900, 1188)
-        assert last > 40
-    }
-}
-
-test "TCP ECMP diamond PNG renders for IPv4 and IPv6" {
-    let hops: Vec<btrace.probe_io.ScriptHop> = []
-    hops.push(hop(1, btrace.model.ipv4(0x0a000001), .TimeExceeded))
-    hops.push(flow_hop(2, 0, btrace.model.ipv4(0x0a000101), .TimeExceeded, 0, 2_000_000))
-    hops.push(flow_hop(2, 1, btrace.model.ipv4(0x0a000201), .TimeExceeded, 0, 2_000_000))
-    hops.push(hop(3, btrace.model.ipv4(0x0a000401), .Destination))
-    let topo = btrace.probe_io.Topology { src: btrace.model.ipv4(0x0a000002), hops }
-    let cfg = btrace.model.Config.default()
-    cfg.proto = .Tcp
-    cfg.dst_port = 80
-    cfg.flows = 2
-    cfg.max_ttl = 6
-    cfg.probes = 1
-    cfg.wait_ns = 1_000_000
-    provide { std.sys.Clock.Live, btrace.probe_io.ProbeIo.Fake(btrace.probe_io.fake_shared(topo, .Tcp, btrace.model.ipv4(0x0a000401))), btraceroute.rdns.NameSys } {
-        let result = btrace.engine.trace_flows(btrace.model.ipv4(0x0a000401), cfg)?
-        let cache = btraceroute.rdns.Cache.new()
-        let png = render_png(result, "tcp.diamond", mut cache, false)
-        assert png_magic(png)
-    }
-    let hops6: Vec<btrace.probe_io.ScriptHop> = []
-    hops6.push(hop(1, v6("2001:db8:1::1"), .TimeExceeded))
-    hops6.push(flow_hop(2, 0, v6("2001:db8:2::1"), .TimeExceeded, 0, 2_000_000))
-    hops6.push(flow_hop(2, 1, v6("2001:db8:3::1"), .TimeExceeded, 0, 2_000_000))
-    hops6.push(hop(3, v6("2001:db8:9::1"), .Destination))
-    let topo6 = btrace.probe_io.Topology { src: v6("2001:db8:1::2"), hops: hops6 }
-    let cfg6 = btrace.model.Config.default()
-    cfg6.proto = .Tcp
-    cfg6.dst_port = 80
-    cfg6.flows = 2
-    cfg6.max_ttl = 6
-    cfg6.probes = 1
-    cfg6.wait_ns = 1_000_000
-    provide { std.sys.Clock.Live, btrace.probe_io.ProbeIo.Fake(btrace.probe_io.fake_shared(topo6, .Tcp, v6("2001:db8:9::1"))), btraceroute.rdns.NameSys } {
-        let result = btrace.engine.trace_flows(v6("2001:db8:9::1"), cfg6)?
-        let cache = btraceroute.rdns.Cache.new()
-        let png = render_png(result, "tcp.v6", mut cache, false)
-        assert png_magic(png)
-    }
+    assert inside > 10
+    assert outside == 0
 }

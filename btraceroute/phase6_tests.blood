@@ -8,7 +8,7 @@ priv fn flow_hop(ttl: u8, flow_id: u64, addr: btrace.model.Ip, kind: btrace.mode
     btrace.probe_io.ScriptHop { ttl, addr, rtt_ns: 2_000_000, kind, code: 0, drop_mask: 0, flow_id, any_flow: false }
 }
 
-test "Fake ECMP topology surfaces MPLS, NAT, and --asn across text, JSON, Unicode, PNG, and SVG" {
+test "Fake ECMP topology surfaces MPLS, NAT, and --asn across text, JSON, and the live graph" {
     let hops: Vec<btrace.probe_io.ScriptHop> = []
     hops.push(btrace.probe_io.ScriptHop {
         ttl: 1,
@@ -61,14 +61,5 @@ test "Fake ECMP topology surfaces MPLS, NAT, and --asn across text, JSON, Unicod
         assert uni.contains("MPLS 104200")
         assert uni.contains("NAT")
         assert uni.contains("AS13335")
-        let png_cache = btraceroute.rdns.Cache.new()
-        let png = btraceroute.render_pixel.render_png(result, "phase6.test", mut png_cache, false)
-        assert png.len() > 8
-        assert png[0] == 0x89
-        let svg_cache = btraceroute.rdns.Cache.new()
-        let svg = btraceroute.render_svg.render(result, "phase6.test", mut svg_cache, false)
-        assert svg.contains("MPLS 104200")
-        assert svg.contains("NAT")
-        assert svg.contains("AS13335")
     }
 }

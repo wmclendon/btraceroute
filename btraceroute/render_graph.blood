@@ -9,553 +9,274 @@ pub struct Options {
     pub dns: bool
     pub proto_label: str = ""
     pub pulse_phase: Option<f64> = .None
+    /// Terminal rows for the whole frame. `0` draws the full graph.
     pub height: u64 = 0
     pub scroll: u64 = 0
     pub footer: str = ""
+    /// Progress text at the right end of the header.
+    pub note: str = ""
 }
 
 /// Default graph options for an 80-column Unicode terminal.
 pub fn Options.default() -> Options {
-    Options { ascii: false, color: false, width: 80, dns: false, proto_label: "", pulse_phase: .None, height: 0, scroll: 0, footer: "" }
+    Options { ascii: false, color: false, width: 80, dns: false, proto_label: "", pulse_phase: .None, height: 0, scroll: 0, footer: "", note: "" }
 }
 
-priv struct Glyphs {
-    h: str
-    v: str
-    tl: str
-    tr: str
-    bl: str
-    br: str
-    tee_r: str
-    tee_l: str
-    tee_d: str
-    tee_u: str
-    cross: str
+/// Rows above the graph body: the header line and a blank line.
+pub const TOP: u64 = 2
+
+/// Rows below the graph body: a blank line and the footer.
+pub const BOTTOM: u64 = 2
+
+/// Rows left for the graph body in a frame of `height` rows.
+pub fn body_rows(height: u64) -> u64 {
+    if height > TOP + BOTTOM + 1 { height - TOP - BOTTOM } else { 1 }
 }
 
-priv fn glyphs(ascii: bool) -> Glyphs {
+/// Largest useful scroll offset for `plan` in a frame of `height` rows.
+pub fn max_scroll(plan: btraceroute.layout.Plan, height: u64) -> u64 {
+    let rows = body_rows(height)
+    if height > 0 && plan.h > rows { plan.h - rows } else { 0 }
+}
+
+priv const UP: u8 = 1
+priv const RIGHT: u8 = 2
+priv const DOWN: u8 = 4
+priv const LEFT: u8 = 8
+
+priv fn line_code(mask: u8, ascii: bool) -> u32 {
     if ascii {
-        Glyphs { h: "-", v: "|", tl: "+", tr: "+", bl: "+", br: "+", tee_r: "+", tee_l: "+", tee_d: "+", tee_u: "+", cross: "+" }
-    } else {
-        Glyphs { h: "─", v: "│", tl: "╭", tr: "╮", bl: "╰", br: "╯", tee_r: "├", tee_l: "┤", tee_d: "┬", tee_u: "┴", cross: "┼" }
+        return if mask == UP | DOWN || mask == UP || mask == DOWN { '|' } else if mask & (UP | DOWN) == 0 { '-' } else { '+' }
+    }
+    match mask {
+        3 => 0x2570,
+        5 => 0x2502,
+        6 => 0x256d,
+        7 => 0x251c,
+        9 => 0x256f,
+        10 => 0x2500,
+        11 => 0x2534,
+        12 => 0x256e,
+        13 => 0x2524,
+        14 => 0x252c,
+        15 => 0x253c,
+        2 | 8 => 0x2500,
+        _ => 0x2502,
     }
 }
 
-priv fn min_ttl(node: btrace.graph.Node) -> u8 {
-    if node.kind is .Source {
-        return 0
-    }
-    loop (i: u64 = 0, best: u8 = 255) {
-        if i >= node.ttls.len() {
-            break best
-        }
-        let t = node.ttls[i]
-        let next = if t < best { t } else { best }
-        continue(i + 1, next)
-    }
+priv fn legend(ascii: bool) -> str {
+    if ascii { "loss: O 0%  o <=25%  = <=60%  . <100%  x no reply" } else { "loss: ● 0%  ◕ ≤25%  ◑ ≤60%  ◔ <100%  ○ no reply" }
 }
 
-priv fn status_of(node: btrace.graph.Node, graph: btrace.graph.PathGraph) -> str {
-    if node.kind is .Silent {
-        return "silent"
-    }
-    if node.kind is .Destination {
-        return "dest"
-    }
-    for hit in graph.loops {
-        if hit.addr == node.addr {
-            return "loop"
-        }
-    }
-    if node.kind is .Source {
-        return "healthy"
-    }
-    if node.recv == 0 {
-        return "silent"
-    }
-    if node.loss_pct >= 50.0 {
-        return "lossy"
-    }
-    if node.loss_pct > 0.0 || node.avg_ns >= 80_000_000 {
-        return "degraded"
-    }
-    "healthy"
+/// Line cells of the graph body in plan coordinates.
+priv struct Wires {
+    w: u64
+    mask: Vec<u8>
+    tone: Vec<btraceroute.layout.Tone>
 }
 
-priv fn fill_glyph(node: btrace.graph.Node, ascii: bool) -> str {
-    if node.kind is .Silent || (node.recv == 0 && !(node.kind is .Source)) {
-        return if ascii { "o" } else { "○" }
-    }
-    if node.kind is .Source {
-        return if ascii { "@" } else { "●" }
-    }
-    let loss = node.loss_pct
-    if ascii {
-        if loss <= 0.0 { "O" } else if loss <= 25.0 { "o" } else if loss <= 60.0 { "=" } else if loss < 100.0 { "." } else { "o" }
-    } else if loss <= 0.0 {
-        "●"
-    } else if loss <= 25.0 {
-        "◕"
-    } else if loss <= 60.0 {
-        "◑"
-    } else if loss < 100.0 {
-        "◔"
-    } else {
-        "○"
-    }
-}
-
-priv fn status_color(status: str) -> str {
-    if status == "lossy" || status == "loop" {
-        btraceroute.style.BLOOD
-    } else if status == "degraded" {
-        btraceroute.style.EMBER
-    } else if status == "silent" {
-        btraceroute.style.ASH
-    } else if status == "dest" {
-        btraceroute.style.SCARLET
-    } else {
-        btraceroute.style.CRIMSON
-    }
-}
-
-priv fn ms(ns: u64) -> str {
-    let s = btrace.stats.rtt_ms_text(ns)
-    s.push("ms")
-    s
-}
-
-priv fn clip(text: str, width: u64, ascii: bool) -> str {
-    if text.len() <= width {
-        return text.clone()
-    }
-    if width <= 1 {
-        return ""
-    }
-    let mark = if ascii { "..." } else { "…" }
-    let keep = if width > mark.len() { width - mark.len() } else { 0 }
-    let cut = text.floor_char_boundary(keep)
-    let s = text[0..cut].clone()
-    s.push(mark)
-    s
-}
-
-priv fn pad_right(text: str, width: u64) -> str {
-    let s = text.clone()
-    loop (i: u64 = text.len()) {
-        if i >= width { break }
-        s.push(" ")
-        continue(i + 1)
-    }
-    s
-}
-
-priv fn host_of(node: btrace.graph.Node, mut cache: btraceroute.rdns.Cache, dns: bool) -> str needs { btraceroute.rdns.NameSys } {
-    if node.kind is .Silent {
-        return "*"
-    }
-    if node.kind is .Source {
-        return "src"
-    }
-    let ip = btrace.model.ip_text(node.addr)
-    let name = if node.hostname.len() > 0 && node.hostname != ip {
-        node.hostname.clone()
-    } else {
-        btraceroute.rdns.lookup(mut cache, node.addr, dns)
-    }
-    if name == ip {
-        ip
-    } else {
-        let h = name.clone()
-        h.push(" (")
-        h.push(ip)
-        h.push(")")
-        h
-    }
-}
-
-priv fn node_line(node: btrace.graph.Node, graph: btrace.graph.PathGraph, mut cache: btraceroute.rdns.Cache, opt: Options) -> str needs { btraceroute.rdns.NameSys } {
-    let g = glyphs(opt.ascii)
-    let status = status_of(node, graph)
-    let ttl = min_ttl(node)
-    let line = ""
-    if node.kind is .Source {
-        line.push("  ")
-    } else {
-        let t = ""
-        t.push_u64(ttl.to_u64())
-        line.push(if ttl < 10 { " " } else { "" })
-        line.push(t)
-        line.push(" ")
-    }
-    line.push(g.v)
-    line.push(" ")
-    let gauge = fill_glyph(node, opt.ascii)
-    line.push(btraceroute.style.paint(opt.color, status_color(status), gauge))
-    line.push(" ")
-    let host_w = if opt.width < 80 { 22 } else if opt.width < 100 { 36 } else { 48 }
-    let host = clip(host_of(node, mut cache, opt.dns), host_w, opt.ascii)
-    line.push(btraceroute.style.paint(opt.color, btraceroute.style.BONE, pad_right(host, host_w)))
-    line.push("  ")
-    if node.kind is .Source {
-        line.push(btraceroute.style.paint(opt.color, btraceroute.style.ASH, "      "))
-    } else if node.kind is .Silent || node.recv == 0 {
-        line.push(btraceroute.style.paint(opt.color, btraceroute.style.ASH, "     *"))
-    } else {
-        line.push(btraceroute.style.paint(opt.color, btraceroute.style.SCARLET, ms(node.avg_ns)))
-    }
-    line.push("  ")
-    line.push(btraceroute.style.paint(opt.color, if node.loss_pct > 0.0 { btraceroute.style.CRIMSON } else { btraceroute.style.ASH }, btrace.stats.loss_text(node.loss_pct)))
-    line.push("  ")
-    line.push(btraceroute.style.paint(opt.color, status_color(status), status))
-    let tags = btrace.graph.node_tags(node)
-    if tags.len() > 0 {
-        line.push("  ")
-        let tag_color = if node.nat_detected { btraceroute.style.SCARLET } else { btraceroute.style.EMBER }
-        line.push(btraceroute.style.paint(opt.color, tag_color, tags))
-    }
-    if node.flows.len() > 0 && node.kind is .Router {
-        line.push("  ")
-        line.push(btraceroute.style.paint(opt.color, btraceroute.style.EMBER, flow_tag(node.flows)))
-    }
-    line
-}
-
-priv fn flow_tag(flows: Vec<u64>) -> str {
-    let s = "[f "
-    loop (i: u64 = 0, out: str = s) {
-        if i >= flows.len() {
-            out.push("]")
-            break out
-        }
-        if i > 0 {
-            out.push(",")
-        }
-        out.push_u64(flows[i])
-        continue(i + 1, move out)
-    }
-}
-
-priv fn layer_nodes(graph: btrace.graph.PathGraph, ttl: u8) -> Vec<u64> {
-    let ids: Vec<u64> = []
-    for n in graph.nodes {
-        if min_ttl(n) == ttl {
-            ids.push(n.id)
+priv fn run_down(mut wires: Wires, x: u64, y0: u64, y1: u64, tone: btraceroute.layout.Tone) {
+    for y in y0..=y1 {
+        let i = y * wires.w + x
+        let bits = (if y > y0 { UP } else { 0 }) | (if y < y1 { DOWN } else { 0 })
+        if bits != 0 {
+            wires.mask[i] = wires.mask[i] | bits
+            wires.tone[i] = tone
         }
     }
-    ids
 }
 
-priv fn max_ttl(graph: btrace.graph.PathGraph) -> u8 {
-    loop (i: u64 = 0, best: u8 = 0) {
-        if i >= graph.nodes.len() {
-            break best
-        }
-        let t = min_ttl(graph.nodes[i])
-        let next = if t > best { t } else { best }
-        continue(i + 1, next)
-    }
-}
-
-priv fn edge_flows(graph: btrace.graph.PathGraph, from: u64, to: u64) -> Vec<u64> {
-    for e in graph.edges {
-        if e.from == from && e.to == to {
-            return e.flows.clone()
+priv fn run_across(mut wires: Wires, y: u64, xa: u64, xb: u64, tone: btraceroute.layout.Tone) {
+    let x0 = if xa < xb { xa } else { xb }
+    let x1 = if xa < xb { xb } else { xa }
+    for x in x0..=x1 {
+        let i = y * wires.w + x
+        let bits = (if x > x0 { LEFT } else { 0 }) | (if x < x1 { RIGHT } else { 0 })
+        if bits != 0 {
+            wires.mask[i] = wires.mask[i] | bits
+            wires.tone[i] = tone
         }
     }
-    []
 }
 
-priv fn children_of(graph: btrace.graph.PathGraph, id: u64) -> Vec<u64> {
-    let out: Vec<u64> = []
-    for e in graph.edges {
-        if e.from == id {
-            out.push(e.to)
-        }
-    }
-    out
-}
-
-priv fn edge_between(graph: btrace.graph.PathGraph, from: u64, to: u64) -> Option<btrace.graph.Edge> {
-    for e in graph.edges {
-        if e.from == from && e.to == to {
-            return .Some(e.clone())
-        }
-    }
-    .None
-}
-
-priv fn connector_label(graph: btrace.graph.PathGraph, from_ids: Vec<u64>, to_ids: Vec<u64>) -> str {
-    if from_ids.len() == 0 || to_ids.len() == 0 {
-        return ""
-    }
-    if edge_between(graph, from_ids[0], to_ids[0]) is .Some(e) {
-        let s = "  "
-        s.push(btrace.stats.rtt_ms_text(e.delta_ns))
-        s.push("ms · ")
-        s.push(btrace.stats.loss_text(e.loss_pct))
-        s
-    } else {
-        ""
-    }
-}
-
-priv fn pulse_mark(opt: Options) -> str {
-    if opt.pulse_phase is .None {
-        return ""
-    }
-    if !opt.color {
-        return ""
-    }
-    let phase = opt.pulse_phase ?? 0.0
-    let slot = (phase * 3.0).to_u64()
-    let mark = if opt.ascii { "*" } else { "◆" }
-    let painted = btraceroute.style.paint(opt.color, btraceroute.style.SCARLET, mark)
-    if slot == 0 {
-        let s = painted
-        s.push(" ")
-        s
-    } else if slot == 1 {
-        let s = " "
-        s.push(painted)
-        s
-    } else {
-        let s = "  "
-        s.push(painted)
-        s
-    }
-}
-
-priv fn connector(graph: btrace.graph.PathGraph, from_ids: Vec<u64>, to_ids: Vec<u64>, opt: Options) -> str {
-    let g = glyphs(opt.ascii)
-    let line = "   "
-    let pulse = pulse_mark(opt)
-    if to_ids.len() <= 1 && from_ids.len() <= 1 {
-        if pulse.len() > 0 {
-            line.push(pulse)
-        } else {
-            line.push(g.v)
-        }
-        line.push(connector_label(graph, from_ids, to_ids))
-        return line
-    }
-    if pulse.len() > 0 {
-        line.push(pulse)
-    }
-    if to_ids.len() > 1 {
-        line.push(g.tee_d)
-        let drawn = loop (i: u64 = 0, acc: str = line) {
-            if i >= to_ids.len() {
-                break acc
+priv fn wires_of(plan: btraceroute.layout.Plan) -> Wires {
+    let wires = Wires { w: plan.w + 1, mask: Vec.filled((plan.w + 1) * plan.h, 0), tone: Vec.filled((plan.w + 1) * plan.h, .Crimson) }
+    // Paint the most telling tone last so shared cells keep it.
+    let order: Vec<btraceroute.layout.Tone> = [.Ash, .Crimson, .Ember, .Blood]
+    for tone in order {
+        for l in plan.links {
+            if btraceroute.layout.link_tone(l.loss_pct) != tone {
+                continue
             }
-            if i > 0 {
-                acc.push(g.h)
-                acc.push(g.tee_d)
+            let a = plan.items[l.from]
+            let b = plan.items[l.to]
+            let ra = plan.rows[a.row]
+            let y0 = ra.y
+            let y1 = plan.rows[b.row].y
+            if a.x == b.x {
+                run_down(mut wires, a.x, y0, y1, tone)
             } else {
-                acc.push(g.h)
-                acc.push(g.h)
+                let yt = y0 + ra.h + (ra.gap - ra.tracks) / 2 + l.track
+                run_down(mut wires, a.x, y0, yt, tone)
+                run_across(mut wires, yt, a.x, b.x, tone)
+                run_down(mut wires, b.x, yt, y1, tone)
             }
-            continue(i + 1, move acc)
         }
-        drawn.push(connector_label(graph, from_ids, to_ids))
-        drawn
-    } else {
-        line.push(g.tee_u)
-        line.push(g.h)
-        line.push(g.h)
-        line.push(connector_label(graph, from_ids, to_ids))
-        line
+    }
+    wires
+}
+
+/// Row lit by the pulse. Only rows that show a straight line count, so the bead never vanishes.
+priv fn pulse_row(wires: Wires, plan: btraceroute.layout.Plan, phase: f64) -> u64 {
+    let lit: Vec<u64> = []
+    for y in 0..plan.h {
+        let has = false
+        for x in 0..wires.w {
+            if wires.mask[y * wires.w + x] == UP | DOWN {
+                has = true
+            }
+        }
+        for r in plan.rows {
+            // Drops sit on the first line of their row and hide the line under them.
+            if r.y == y && !has_route(plan, r) {
+                has = false
+            }
+        }
+        if has {
+            lit.push(y)
+        }
+    }
+    if lit.len() == 0 {
+        return std.u64.MAX
+    }
+    let i = (std.f64.clamp(phase, 0.0, 0.999) * lit.len().to_f64()).to_u64()
+    lit[i]
+}
+
+priv fn has_route(plan: btraceroute.layout.Plan, row: btraceroute.layout.Row) -> bool {
+    for id in row.items {
+        if plan.items[id].node == btraceroute.layout.ROUTE {
+            return true
+        }
+    }
+    false
+}
+
+/// Header line: program, target, protocol, and progress.
+priv fn draw_header(mut g: btraceroute.grid.Grid, target_name: str, opt: Options) {
+    let x = btraceroute.grid.put(mut g, 1, 0, "btraceroute", .Ember, true)
+    x = btraceroute.grid.put(mut g, x + 1, 0, target_name, .Bone, true)
+    if opt.proto_label.len() > 0 {
+        x = btraceroute.grid.put(mut g, x + 2, 0, opt.proto_label, .Ash, false)
+    }
+    if opt.note.len() > 0 {
+        let n = std.text.char_count(opt.note)
+        let at = if g.w > n + 1 { (g.w - n - 1).to_i64() } else { 0 }
+        if at > x + 1 {
+            let _ = btraceroute.grid.put(mut g, at, 0, opt.note, .Ash, false)
+        }
     }
 }
 
-priv fn branch_note(graph: btrace.graph.PathGraph, id: u64, opt: Options) -> str {
-    if !graph.branches.contains(id) {
-        return ""
+priv fn draw_footer(mut g: btraceroute.grid.Grid, plan: btraceroute.layout.Plan, opt: Options, scroll: u64, lines: bool) {
+    let y = (g.h - 1).to_i64()
+    let x = 1
+    if opt.footer.len() > 0 {
+        x = btraceroute.grid.put(mut g, x, y, opt.footer, .Ash, false) + 3
     }
-    let kids = children_of(graph, id)
-    let s = "    "
-    s.push(btraceroute.style.paint(opt.color, btraceroute.style.EMBER, "branch"))
-    loop (i: u64 = 0, out: str = s) {
-        if i >= kids.len() {
-            break out
+    let below = max_scroll(plan, opt.height) - scroll
+    if below > 0 || scroll > 0 {
+        let more = if opt.ascii { "rows above " } else { "↑ " }
+        more.push_u64(scroll)
+        more.push(if opt.ascii { "  below " } else { "  ↓ " })
+        more.push_u64(below)
+        more.push(if opt.ascii { "" } else { " rows" })
+        x = btraceroute.grid.put(mut g, x, y, more, .Ember, false) + 3
+    }
+    let text = if lines { legend(opt.ascii) } else { "fuller drop = more replies" }
+    let n = std.text.char_count(text)
+    if opt.height == 0 {
+        let _ = btraceroute.grid.put(mut g, x, y, text, .Ash, false)
+    } else if x.to_u64() + n + 1 <= g.w {
+        let _ = btraceroute.grid.put(mut g, (g.w - n - 1).to_i64(), y, text, .Ash, false)
+    }
+}
+
+/// Compose one frame. With `lines` off, drops and links are left blank for a pixel painter to fill.
+pub fn draw(plan: btraceroute.layout.Plan, lead: u64, target_name: str, opt: Options, lines: bool) -> btraceroute.grid.Grid {
+    let h = if opt.height == 0 { plan.h + TOP + BOTTOM } else if opt.height < TOP + BOTTOM + 1 { TOP + BOTTOM + 1 } else { opt.height }
+    let g = btraceroute.grid.Grid.new(if opt.width == 0 { 80 } else { opt.width }, h)
+    let limit = max_scroll(plan, opt.height)
+    let scroll = if opt.scroll > limit { limit } else { opt.scroll }
+    let seen = if opt.height == 0 { plan.h } else { body_rows(opt.height) }
+    if lines {
+        let wires = wires_of(plan)
+        let lit = if opt.pulse_phase is .Some(phase) && opt.color { pulse_row(wires, plan, phase) } else { std.u64.MAX }
+        for y in 0..plan.h {
+            if y < scroll || y >= scroll + seen {
+                continue
+            }
+            for x in 0..wires.w {
+                let mask = wires.mask[y * wires.w + x]
+                if mask != 0 {
+                    let on = y == lit
+                    let bead = on && mask == UP | DOWN
+                    let code: u32 = if bead { if opt.ascii { '*' } else { 0x25c6 } } else { line_code(mask, opt.ascii) }
+                    let tone = if on { btraceroute.layout.Tone.Scarlet } else { wires.tone[y * wires.w + x] }
+                    btraceroute.grid.set(mut g, x.to_i64(), (y - scroll + TOP).to_i64(), btraceroute.grid.Cell { code, tone, strong: on })
+                }
+            }
         }
-        let flows = edge_flows(graph, id, kids[i])
-        out.push(" ")
-        out.push(flow_tag(flows))
-        continue(i + 1, move out)
     }
+    for r in plan.rows {
+        for line in 0..r.h {
+            let y = r.y + line
+            if y < scroll || y >= scroll + seen {
+                continue
+            }
+            let at = (y - scroll + TOP).to_i64()
+            if line == 0 && r.hop.len() > 0 {
+                btraceroute.grid.put(mut g, plan.x.to_i64(), at, r.hop, .Ember, false)
+            }
+            for id in r.items {
+                let item = plan.items[id]
+                if item.node == btraceroute.layout.ROUTE {
+                    continue
+                }
+                if line == 0 && lines {
+                    let _ = btraceroute.grid.put(mut g, item.x.to_i64(), at, btraceroute.layout.drop_mark(item.mark, opt.ascii), item.mark.tone, false)
+                }
+                if line < item.lines.len() {
+                    let col = (item.x + lead).to_i64()
+                    let first = line == 0
+                    for span in item.lines[line] {
+                        col = btraceroute.grid.put(mut g, col, at, span.text, span.tone, first)
+                        first = false
+                    }
+                }
+            }
+        }
+    }
+    draw_header(mut g, target_name, opt)
+    draw_footer(mut g, plan, opt, scroll, lines)
+    g
+}
+
+/// Columns between a drop glyph and its label.
+pub const LEAD: u64 = 2
+
+/// Lay out `graph` for a character frame described by `opt`.
+pub fn plan_for(graph: btrace.graph.PathGraph, mut cache: btraceroute.rdns.Cache, opt: Options) -> btraceroute.layout.Plan needs { btraceroute.rdns.NameSys } {
+    let names = btraceroute.layout.labels(graph, mut cache, opt.dns)
+    let cols = if opt.width == 0 { 80 } else { opt.width }
+    btraceroute.layout.plan(graph, names, btraceroute.layout.Space { cols: if cols > 2 { cols - 1 } else { cols }, rows: if opt.height == 0 { 0 } else { body_rows(opt.height) }, lead: LEAD, bend: 1 }, opt.ascii)
 }
 
 /// Render `graph` as a layered terminal DAG.
 pub fn render(graph: btrace.graph.PathGraph, target_name: str, mut cache: btraceroute.rdns.Cache, opt: Options) -> str needs { btraceroute.rdns.NameSys } {
-    let g = glyphs(opt.ascii)
-    let out = ""
-    out.push(btraceroute.style.paint(opt.color, btraceroute.style.EMBER, "btraceroute"))
-    out.push(" ")
-    out.push(target_name)
-    if opt.proto_label.len() > 0 {
-        out.push("  ")
-        out.push(opt.proto_label)
-    }
-    out.push("\n")
-    let last = max_ttl(graph)
-    let body = loop (ttl: u8 = 0, acc: str = out) {
-        if ttl > last {
-            break acc
-        }
-        let ids = layer_nodes(graph, ttl)
-        if ids.len() == 0 {
-            if ttl == 255 { break acc }
-            continue(ttl + 1, move acc)
-        }
-        if ttl > 0 {
-            let prev = layer_nodes(graph, ttl - 1)
-            acc.push(connector(graph, prev, ids, opt))
-            acc.push("\n")
-        }
-        let drawn = loop (i: u64 = 0, lines: str = acc) {
-            if i >= ids.len() {
-                break lines
-            }
-            let node = graph.nodes[ids[i]].clone()
-            if i > 0 {
-                lines.push("   ")
-                lines.push(g.tee_r)
-                lines.push("\n")
-            }
-            lines.push(node_line(node, graph, mut cache, opt))
-            lines.push("\n")
-            let note = branch_note(graph, node.id, opt)
-            if note.len() > 0 {
-                lines.push(note)
-                lines.push("\n")
-            }
-            continue(i + 1, move lines)
-        }
-        if ttl == 255 {
-            break drawn
-        }
-        continue(ttl + 1, move drawn)
-    }
-    if graph.merges.len() > 0 {
-        body.push(btraceroute.style.paint(opt.color, btraceroute.style.EMBER, "merge"))
-        body.push(" ")
-        loop (i: u64 = 0) {
-            if i >= graph.merges.len() { break }
-            if i > 0 { body.push(", ") }
-            let id = graph.merges[i]
-            if id < graph.nodes.len() {
-                body.push(btrace.model.ip_text(graph.nodes[id].addr))
-            }
-            continue(i + 1)
-        }
-        body.push("\n")
-    }
-    if graph.loops.len() > 0 {
-        body.push(btraceroute.style.paint(opt.color, btraceroute.style.BLOOD, "loop"))
-        body.push(" detected\n")
-    }
-    if opt.ascii {
-        body.push(btraceroute.style.paint(opt.color, btraceroute.style.ASH, "legend: O 0%  o 1-25%  = 26-60%  . 61-99%  o 100%  healthy  degraded  lossy  silent *  loop  dest"))
-    } else {
-        body.push(btraceroute.style.paint(opt.color, btraceroute.style.ASH, "legend: ● 0%  ◕ 1-25%  ◑ 26-60%  ◔ 61-99%  ○ 100%  healthy  degraded  lossy  silent *  loop  dest"))
-    }
-    if opt.ascii {
-        body.push("  ascii")
-    }
-    if opt.width < 80 {
-        body.push("  narrow")
-    }
-    body.push("\n")
-    if opt.footer.len() > 0 {
-        body.push(btraceroute.style.paint(opt.color, btraceroute.style.ASH, opt.footer))
-        body.push("\n")
-    }
-    let framed = if opt.height > 0 && opt.width > 0 { clip_width(body, opt.width) } else { body }
-    viewport(framed, opt.height, opt.scroll)
-}
-
-priv fn clip_cols(text: str, width: u64) -> str {
-    if width == 0 {
-        return text.clone()
-    }
-    loop (i: u64 = 0, vis: u64 = 0, acc: str = "") {
-        if i >= text.len() {
-            break acc
-        }
-        if text.byte(i) == 27 {
-            let start = i
-            let next = loop (j: u64 = i + 1) {
-                if j >= text.len() {
-                    break text.len()
-                }
-                let b = text.byte(j)
-                if (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') {
-                    break j + 1
-                }
-                continue(j + 1)
-            }
-            acc.push(text[start..next].clone())
-            continue(next, vis, move acc)
-        }
-        if vis >= width {
-            break acc
-        }
-        let pair = btraceroute.font.next_code(text, i)
-        acc.push(text[i..pair.1].clone())
-        continue(pair.1, vis + 1, move acc)
-    }
-}
-
-/// Clip every line of `frame` to `width` visible columns, keeping ANSI escapes.
-pub fn clip_width(frame: str, width: u64) -> str {
-    let lines = split_lines(frame)
-    loop (i: u64 = 0, acc: str = "") {
-        if i >= lines.len() {
-            break acc
-        }
-        acc.push(clip_cols(lines[i], width))
-        acc.push("\n")
-        continue(i + 1, move acc)
-    }
-}
-
-priv fn split_lines(text: str) -> Vec<str> {
-    let lines: Vec<str> = []
-    loop (i: u64 = 0, start: u64 = 0, acc: Vec<str> = lines) {
-        if i >= text.len() {
-            if start < text.len() {
-                acc.push(text[start..text.len()].clone())
-            }
-            break acc
-        }
-        if text.byte(i) == '\n' {
-            acc.push(text[start..i].clone())
-            continue(i + 1, i + 1, move acc)
-        }
-        continue(i + 1, start, move acc)
-    }
-}
-
-/// Clip a rendered frame to `height` lines starting at `scroll`.
-pub fn viewport(frame: str, height: u64, scroll: u64) -> str {
-    if height == 0 {
-        return frame.clone()
-    }
-    let lines = split_lines(frame)
-    if lines.len() <= height {
-        return frame.clone()
-    }
-    let max_scroll = lines.len() - height
-    let start = if scroll > max_scroll { max_scroll } else { scroll }
-    loop (i: u64 = 0, acc: str = "") {
-        if i >= height {
-            break acc
-        }
-        acc.push(lines[start + i])
-        acc.push("\n")
-        continue(i + 1, move acc)
-    }
+    let plan = plan_for(graph, mut cache, opt)
+    btraceroute.grid.to_text(draw(plan, LEAD, target_name, opt, true), opt.color)
 }
 
 /// Count lines in a rendered frame.
