@@ -7,11 +7,12 @@
 - Later passes replace the graph only once complete. Quitting mid-pass keeps the last complete result, and the final graph is printed into the normal screen on exit.
 - Remove `--snapshot`, `--export-gif`, and `--gif-speed`, with the PNG snapshot, SVG, and GIF renderers. Left/right scrolling is gone because the layout fits the window width; Space, `b`, and Page Up/Down now move by a page.
 - Windows narrower than 80 columns no longer switch to ASCII.
+- Add CI for Linux x86-64 and macOS arm64, and tagged GitHub releases. Both ECMP labs now fail unless both branches are found. Packaged Linux binaries are static and run on any x86-64 CPU.
 - Pin Blood `0.0.25`. No source migration was needed from `0.0.23`.
 - Keep live TTY redraws intact on macOS and Linux terminals. Raw keyboard mode shares the terminal file description with stdout, so marking stdin non-blocking also made frame writes non-blocking and truncated Kitty/iTerm2 images to 1024 bytes. Live mode now polls stdin, writes full frames, paints the alternate screen immediately, and honors `q` / Ctrl+C during probe waits.
 - Pin Blood `0.0.23`. Blood `0.0.23` refuses checkout pins older than `0.0.23`, so `workspace.blood` now requires that compiler. Rootless tests, lint, and the Linux binary build pass on `0.0.23`. Windows live traces remain stubbed: `std.os.Libc.socket` / `setsockopt` / `getsockname` / `poll` are still POSIX-only, and `blood build --target windows-x64 --emit ir` still succeeds.
 - Stop the Phase 6 Fake ECMP test from writing a PNG to `/opt/cursor/artifacts`. That Cloud Agent path is missing on a normal macOS or Linux checkout, so `blood test` failed with `std.sys.IoError`. The test still checks the in-memory PNG header.
-- Keep the TTY live graph running until `q` or Ctrl+C. After each Paris pass the display stays up, the artery pulse continues, and the next pass starts automatically. Live Kitty and iTerm2 frames fit the terminal, including wide ECMP rows whose snapshot canvas is 2216 pixels across for 6 flows. Unicode graphs clip to the window, and arrow keys or `h`/`j`/`k`/`l` scroll a tall or wide path. Redraws use the alternate screen and replace the previous image in place to cut flicker. `--export-gif` still records the first live pass only.
+- Keep the TTY live graph running until `q` or Ctrl+C. After each Paris pass the display stays up, the artery pulse continues, and the next pass starts automatically. Redraws use the alternate screen and replace the previous image in place to cut flicker.
 
 ## 0.1.0-alpha.7 — 2026-12-24
 

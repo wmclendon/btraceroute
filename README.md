@@ -25,6 +25,21 @@ Package a host tarball and SHA-256 sidecar:
 scripts/package.sh
 ```
 
+On x86-64 Linux the packaged binary is static and runs on any x86-64 CPU. That build needs musl (`musl-dev` on Debian and Ubuntu).
+
+## CI and releases
+
+`.github/workflows/ci.yml` runs on every pull request and on `main`, on Linux x86-64 and macOS arm64. It runs the check, lint, tests, and packaging above, then sends real probes as root: a loopback trace and a live-graph session on both systems, and the IPv4 and IPv6 ECMP labs on Linux. The tarballs are kept as workflow artifacts for 14 days.
+
+To release, set the new version in `btrace/lib.blood`, both `package.blood` files, `btraceroute/cli.blood`, this README, and `CHANGELOG.md`, merge, then push a matching tag:
+
+```sh
+git tag v0.1.0-alpha.8
+git push origin v0.1.0-alpha.8
+```
+
+`.github/workflows/release.yml` refuses a tag that does not match `btrace/lib.blood`, repeats the CI run, and publishes both tarballs with their checksums. A version with a suffix, such as `-alpha.8`, becomes a prerelease.
+
 ## Privileges
 
 Raw IPv4 and IPv6 sockets need extra privilege.
@@ -134,9 +149,15 @@ Color follows `std.sys.ColorMode`: `--no-color`, `--plain`, a non-empty `NO_COLO
 
 ## Example output
 
-Pixel graph of a 16-flow trace whose fourth hop has 12 routers (scripted topology, rendered with the built-in font):
+Both pictures come from scripted topologies and use the built-in font. In Ghostty, Kitty, and WezTerm the labels use your terminal's own font.
 
-![16-flow ECMP path](docs/images/live-ecmp.png)
+IPv4, 16 flows, with 12 routers at hop 4:
+
+![IPv4 path with 16 flows and a 12-router ECMP hop](docs/images/live-ecmp.png)
+
+IPv6, 6 flows, with reverse DNS names:
+
+![IPv6 path with 6 flows and two ECMP hops](docs/images/live-ecmp-ipv6.png)
 
 Text table (`--text` or non-TTY):
 
@@ -182,8 +203,10 @@ A hop that never answers prints `*`. Reverse DNS falls back to the canonical IP 
 - `btraceroute/` — CLI, reverse DNS, optional Team Cymru ASN lookups, DNS TXT codec, text renderer, JSON renderer, graph layout engine, cell grid, Unicode graph painter, pixel artery painter, Kitty/iTerm2 transport, live TTY redraw
 - `lab/ecmp-netns.sh` — Linux network-namespace IPv4 ECMP diamond
 - `lab/ecmp-netns-v6.sh` — Linux network-namespace IPv6 ECMP diamond
+- `lab/live-smoke.py` — runs the live graph in a pseudo-terminal, quits, and checks the result
 - `scripts/package.sh` — host tarball and SHA-256 sidecar
-- `docs/images/` — rendered ECMP blood-drop examples
+- `.github/workflows/` — CI and tagged releases
+- `docs/images/` — the example pictures above
 
 OS differences (`IP_TTL` / `IPV6_UNICAST_HOPS`, `IP_HDRINCL`, `AF_INET6`, `sockaddr_in6`, Darwin host-order `ip_len`/`ip_off` under `IP_HDRINCL`, Windows Winsock constants) live in `btrace/sys_sock.blood` and are selected with `std.os.target()`.
 

@@ -1,15 +1,26 @@
 #!/usr/bin/env bash
-# Build a host tarball of btraceroute plus a SHA-256 sidecar.
+# Build a host tarball of btraceroute plus a SHA-256 sidecar, then run the packaged program.
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-VERSION=${VERSION:-0.1.0-alpha.7}
+cd "$ROOT"
 OUT=${OUT:-$ROOT/dist}
+VERSION=$(awk -F'"' '/^pub const VERSION/ { print $2; exit }' btrace/lib.blood)
+if [[ -z $VERSION ]]; then
+    echo "cannot read VERSION from btrace/lib.blood" >&2
+    exit 1
+fi
 
+build=(blood build btraceroute.main -o "$ROOT/bin/btraceroute")
 platform=$(uname -sm)
 case "$platform" in
     "Darwin arm64") host=macos-arm64 ;;
-    "Linux x86_64") host=linux-x86_64 ;;
+    "Linux x86_64")
+        host=linux-x86_64
+        # Static, and for any x86-64 CPU. The defaults need this machine's glibc or newer, and AVX2.
+        build+=(--target x86_64-unknown-linux-musl)
+        export BLOOD_CPU=generic
+        ;;
     "Linux aarch64") host=linux-arm64 ;;
     *)
         echo "no package target for $platform" >&2
@@ -23,7 +34,11 @@ if ! command -v blood >/dev/null 2>&1; then
 fi
 
 mkdir -p "$OUT" "$ROOT/bin"
-blood build btraceroute.main -o "$ROOT/bin/btraceroute"
+"${build[@]}"
+# Not on macOS: strip breaks the code signature, and the system then kills the program.
+if [[ $host == linux-* ]]; then
+    strip --strip-unneeded "$ROOT/bin/btraceroute"
+fi
 
 stage=$(mktemp -d "$OUT/stage.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
@@ -43,6 +58,16 @@ tar -C "$stage" -czf "$archive" "$name"
         shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
     fi
 )
+
+mkdir "$stage/verify"
+tar -C "$stage/verify" -xzf "$archive"
+bin="$stage/verify/$name/btraceroute"
+got=$("$bin" --version)
+if [[ $got != "$VERSION" ]]; then
+    echo "packaged program reports version $got, but btrace/lib.blood says $VERSION" >&2
+    exit 1
+fi
+"$bin" --help >/dev/null
 
 echo "wrote $archive"
 echo "wrote $archive.sha256"
