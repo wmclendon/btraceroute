@@ -10,3 +10,4 @@
 *.obj
 /btraceroute/btraceroute
 /btrace/btrace
+.claude/settings.local.json
