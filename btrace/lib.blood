@@ -1,7 +1,7 @@
 namespace btrace
 
-/// Library version. Matches the `0.1.0-alpha.7` CLI release.
-pub const VERSION: str = "0.1.0-alpha.7"
+/// Library version. Matches the `0.1.0-alpha.8` CLI release.
+pub const VERSION: str = "0.1.0-alpha.8"
 
 /// Default first TTL.
 pub const DEFAULT_FIRST_TTL: u8 = 1
