@@ -110,7 +110,7 @@ Live traceroute still cannot run on Windows with this toolchain:
 | `--no-pulse` | off | Hide the moving pulse in the live graph |
 | `--no-color` | auto | Disable ANSI color |
 | `--color` | auto | Force ANSI color |
-| `--version` | | Print `0.1.0-alpha.7` |
+| `--version` | | Print `0.1.0-alpha.8` |
 | `--help` | | Print usage |
 
 When neither `-4` nor `-6` is passed, a literal address selects its family and a hostname uses the first matching `std.sys.Dns.resolve` result.

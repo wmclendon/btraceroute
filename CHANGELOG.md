@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.1.0-alpha.8 — 2026-12-27
+
+A redrawn live graph, Blood 0.0.25, and CI with tagged releases. The image and GIF exports are gone.
+
 - Redraw the live graph on a new layered layout engine shared by the pixel and Unicode views. Hops are ordered to cut crossings and centered; wide ECMP hops stagger over two rows or fold into a roster; silent TTL runs collapse; tall paths tighten before they scroll. The Unicode view now draws real branch and merge lines instead of a list.
 - Kitty-protocol terminals show labels as real terminal text over the picture, so they are sharp on high-density displays. The picture is sent only when it changes, and the pulse moves a small sprite. A 2400x1700 frame takes about 25 ms to lay out and encode; before, every tick re-encoded the whole picture.
 - Later passes replace the graph only once complete. Quitting mid-pass keeps the last complete result, and the final graph is printed into the normal screen on exit.
