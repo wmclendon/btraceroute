@@ -15,8 +15,8 @@ pub fn main() -> u8 needs { std.sys.Host, std.os.Libc } {
                     1
                 }
             },
-            btrace.model.ConfigError.BadProto | btrace.model.ConfigError.BadTtl | btrace.model.ConfigError.BadProbes | btrace.model.ConfigError.BadFlows | btrace.model.ConfigError.BadFamily | btrace.model.ConfigError.BadGraphics | btrace.model.ConfigError.BadGifSpeed => {
-                std.sys.Stdio.eprintln("btraceroute: invalid --proto, TTL, --probes, --flows, address family, --graphics, or --gif-speed")
+            btrace.model.ConfigError.BadProto | btrace.model.ConfigError.BadTtl | btrace.model.ConfigError.BadProbes | btrace.model.ConfigError.BadFlows | btrace.model.ConfigError.BadFamily | btrace.model.ConfigError.BadGraphics => {
+                std.sys.Stdio.eprintln("btraceroute: invalid --proto, TTL, --probes, --flows, address family, or --graphics")
                 1
             },
             btrace.engine.EngineError.PermissionDenied => {
@@ -58,43 +58,18 @@ fn run() -> u8 needs { std.sys.Host, std.os.Libc, btraceroute.rdns.NameSys, btra
     let live = wants_live(args)
     let outcome = if live {
         run_live(args, dest, cfg)?
-    } else if args.export_gif.len() > 0 {
-        let state = btrace.probe_io.open_live_shared(dest, cfg.proto)?
-        let tape = btraceroute.export.tape_shared()
-        let traced = try {
-            provide { btrace.probe_io.ProbeIo.Live(dest, move state), btrace.engine.TraceProgress.Record(tape) } {
-                btrace.engine.trace_flows_live(dest, cfg)?
-            }
-        } catch {
-            btrace.engine.EngineError.PermissionDenied => {
-                let _ = btraceroute.export.tape_take(move tape)
-                fail btrace.engine.EngineError.PermissionDenied
-            },
-            btrace.engine.EngineError.Io { detail } => {
-                let _ = btraceroute.export.tape_take(move tape)
-                fail btrace.engine.EngineError.Io { detail }
-            },
-        }
-        LiveOutcome { result: traced, stopped: false, snaps: btraceroute.export.tape_take(move tape) }
     } else {
         let state = btrace.probe_io.open_live_shared(dest, cfg.proto)?
         let traced = provide { btrace.probe_io.ProbeIo.Live(dest, move state) } {
             btrace.engine.trace_flows(dest, cfg)?
         }
-        LiveOutcome { result: traced, stopped: false, snaps: [] }
+        LiveOutcome { result: traced, stopped: false }
     }
     let result = outcome.result
     let stopped = outcome.stopped
     result.target_name = args.target.clone()
     let asn_cache = btraceroute.asn.Cache.new()
     let result = btraceroute.asn.with_asn(move result, mut asn_cache, args.asn)
-    if args.snapshot.len() > 0 {
-        btraceroute.export.write_snapshot(result.clone(), args.snapshot, args.target, !args.no_dns)?
-    }
-    if args.export_gif.len() > 0 {
-        let tape = btraceroute.export.GifTape { snaps: outcome.snaps.clone() }
-        btraceroute.export.write_gif(tape, result, args.export_gif, args.target, btraceroute.export.GifOpts { dns: !args.no_dns, pulse: !args.no_pulse, speed: args.gif_speed })?
-    }
     let cache = btraceroute.rdns.Cache.new()
     if args.json {
         let text = btraceroute.render_json.render(move result, args.target, mut cache, !args.no_dns)
@@ -120,7 +95,6 @@ fn run() -> u8 needs { std.sys.Host, std.os.Libc, btraceroute.rdns.NameSys, btra
 struct LiveOutcome {
     result: btrace.engine.TraceResult
     stopped: bool
-    snaps: Vec<btrace.engine.TraceResult>
 }
 
 priv fn run_live(args: btraceroute.cli.Args, dest: btrace.model.Ip, cfg: btrace.model.Config) -> LiveOutcome needs { std.sys.Host, std.sys.Clock, std.os.Libc, btraceroute.rdns.NameSys, btraceroute.asn.AsnLookup } fails { btrace.engine.EngineError, btrace.probe_io.ProbeError, std.sys.IoError } {
@@ -146,12 +120,18 @@ priv fn run_live(args: btraceroute.cli.Args, dest: btrace.model.Ip, cfg: btrace.
                 if btraceroute.live.aborted(screen) {
                     break acc
                 }
+                btraceroute.live.commit(screen, acc.clone())
                 btraceroute.live.hold(screen, watcher, 1_200_000_000)
                 if btraceroute.live.aborted(screen) {
                     break acc
                 }
                 btraceroute.live.next_cycle(screen)
-                continue(btrace.engine.trace_flows_live(dest, cfg)?)
+                let next = btrace.engine.trace_flows_live(dest, cfg)?
+                // Quitting mid-pass leaves `next` partial, so keep the last complete result.
+                if btraceroute.live.aborted(screen) {
+                    break acc
+                }
+                continue(move next)
             }
         }
     } catch {
@@ -168,9 +148,8 @@ priv fn run_live(args: btraceroute.cli.Args, dest: btrace.model.Ip, cfg: btrace.
     }
     std.sys.Signals.close(move watcher) ?? ()
     let stopped = btraceroute.live.aborted(screen)
-    let snaps = btraceroute.live.take_snaps(screen)
     btraceroute.live.finish(move screen)
-    LiveOutcome { result: traced, stopped, snaps }
+    LiveOutcome { result: traced, stopped }
 }
 
 priv fn wants_live(args: btraceroute.cli.Args) -> bool needs { std.sys.Tty, std.os.Libc } {

@@ -5,47 +5,39 @@ priv fn probe(tty: bool, tmux: bool, term: str, program: str, ghostty: bool, kit
 }
 
 test "Kitty chunked base64 uses 4096-byte frames and m=1/m=0" {
-    let png = loop (i: u64 = 0, acc: Vec<u8> = []) {
-        if i >= 4000 {
-            break acc
-        }
-        acc.push((i % 251).to_u8())
-        continue(i + 1, move acc)
-    }
-    let framed = kitty_transmit(png)
-    assert framed.contains("\u{1b}_Ga=T,f=100,i=1,q=2,m=1;")
+    let png: Vec<u8> = Vec.filled(4000, 7)
+    let framed = kitty_graph(png, 80, 24)
+    assert framed.starts_with("\u{1b}_Ga=T,f=100,i=1,p=1,q=2,C=1,z=-2,c=80,r=24,m=1;")
     assert framed.contains("\u{1b}_Gm=0;")
-    assert framed.contains("\u{1b}\\")
+    assert framed.ends_with("\u{1b}\\")
     let small: Vec<u8> = [0x89, 'P', 'N', 'G']
-    let one = kitty_transmit(small)
-    assert one.contains("m=0;")
+    let one = kitty_graph(small, 80, 24)
+    assert one.contains(",m=0;")
     assert !one.contains("m=1;")
 }
 
-test "Kitty delete sequence targets image id 1" {
+test "Kitty beads are uploaded once, then placed by id under the text" {
+    let up = kitty_bead_upload([0x89, 'P', 'N', 'G'])
+    assert up.contains("a=t")
+    assert up.contains("i=2")
+    let bead = kitty_bead(3, 5, 11)
+    assert bead == "\u{1b}_Ga=p,i=2,p=3,X=5,Y=11,C=1,z=-1,q=2\u{1b}\\"
+    assert kitty_unplace(BEAD_IMAGE).contains("d=i,i=2")
+    assert move_to(4, 9) == "\u{1b}[10;5H"
+}
+
+test "Kitty delete frees both live images" {
     let del = kitty_delete()
-    assert del.contains("a=d")
-    assert del.contains("d=i")
-    assert del.contains("i=1")
-    assert del.contains("q=2")
+    assert del.contains("d=I,i=1")
+    assert del.contains("d=I,i=2")
 }
 
 test "iTerm2 framing wraps base64 with size and BEL" {
     let png: Vec<u8> = [0x89, 'P', 'N', 'G', 1, 2, 3]
-    let framed = iterm2_transmit(png)
+    let framed = iterm2_transmit_fit(png, 0, 0)
     assert framed.starts_with("\u{1b}]1337;File=inline=1;preserveAspectRatio=1;size=")
     assert framed.contains("size=7:")
     assert framed.ends_with("\u{07}")
-}
-
-test "Kitty live redraw replaces image id 1 without deleting first" {
-    let png: Vec<u8> = [0x89, 'P', 'N', 'G']
-    let first = kitty_redraw_fit(png, true, 80, 24)
-    let next = kitty_redraw_fit(png, false, 80, 24)
-    assert first.contains("c=80")
-    assert first.contains("r=24")
-    assert !next.contains("a=d")
-    assert next.contains("c=80")
 }
 
 test "iTerm2 live redraw fits the image to terminal cells" {

@@ -38,13 +38,7 @@ pub struct Args {
     pub ascii: bool
     @cli.Command(long: "graphics", default: "auto", help: "Inline graphics: auto, kitty, iterm2, unicode, or ascii")
     pub graphics: str
-    @cli.Command(long: "snapshot", default: "", help: "Write the blood-drop graph to FILE (.svg or .png)")
-    pub snapshot: str
-    @cli.Command(long: "export-gif", default: "", help: "Write an animated blood-drop GIF to FILE.gif")
-    pub export_gif: str
-    @cli.Command(long: "gif-speed", default: "1.0", help: "GIF playback speed; 2.0 is twice as fast")
-    pub gif_speed: f64
-    @cli.Command(long: "no-pulse", help: "Disable the moving artery pulse in live redraws and GIF frames")
+    @cli.Command(long: "no-pulse", help: "Disable the moving pulse in the live graph")
     pub no_pulse: bool
     @cli.Command(long: "no-color", help: "Disable ANSI color")
     pub no_color: bool
@@ -78,9 +72,6 @@ pub fn to_config(args: Args) -> btrace.model.Config fails { btrace.model.ConfigE
     }
     if !btraceroute.term_gfx.valid_mode(args.graphics) {
         fail .BadGraphics
-    }
-    if args.gif_speed <= 0.0 || !std.f64.is_finite(args.gif_speed) {
-        fail .BadGifSpeed
     }
     let proto = if args.proto == "icmp" {
         btrace.model.Proto.Icmp

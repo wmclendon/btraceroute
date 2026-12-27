@@ -33,10 +33,12 @@ test "IPv4 ECMP diamond graph renders branches, merge, and destination" {
         assert text.contains("10.0.1.1")
         assert text.contains("10.0.2.1")
         assert text.contains("dest")
-        assert text.contains("branch")
-        assert text.contains("merge")
-        assert text.contains("legend:")
-        assert text.contains("│") || text.contains("─")
+        // One rail fans out, one rail merges back, both centered on the parent.
+        assert text.contains("┴")
+        assert text.contains("┬")
+        assert text.contains("╭")
+        assert text.contains("╯")
+        assert text.contains("loss: ● 0%")
         assert text.contains("●")
         assert !text.contains("\u{1b}[")
     }
@@ -61,7 +63,6 @@ test "IPv6 ECMP diamond graph keeps long addresses readable" {
         assert text.contains("2001:db8:2::1")
         assert text.contains("2001:db8:3::1")
         assert text.contains("dest")
-        assert text.contains("legend:")
         assert text.contains("●")
     }
 }
@@ -81,7 +82,7 @@ test "ASCII mode uses plus, dash, and pipe glyphs" {
         let cache = btraceroute.rdns.Cache.new()
         let text = render(result.graph, "ascii.test", mut cache, Options { ascii: true, color: false, width: 80, dns: false })
         assert text.contains("|")
-        assert text.contains("ascii")
+        assert text.contains("O 10.0.0.1")
         assert !text.contains("│")
         assert !text.contains("─")
     }
@@ -105,7 +106,7 @@ test "color mode emits Blood-motif ANSI accents" {
     }
 }
 
-test "narrow terminals clip host labels and mark the layout" {
+test "narrow terminals keep every line inside the window" {
     let hops: Vec<btrace.probe_io.ScriptHop> = []
     hops.push(hop(1, v6("2001:db8:ffff:ffff:ffff:ffff:ffff:1"), .Destination))
     let topo = btrace.probe_io.Topology { src: v6("2001:db8::2"), hops }
@@ -118,7 +119,9 @@ test "narrow terminals clip host labels and mark the layout" {
         let result = btrace.engine.trace_flows(v6("2001:db8:ffff:ffff:ffff:ffff:ffff:1"), cfg)?
         let cache = btraceroute.rdns.Cache.new()
         let text = render(result.graph, "narrow.test", mut cache, Options { ascii: true, color: false, width: 60, dns: false })
-        assert text.contains("narrow")
+        for line in text.lines() {
+            assert std.text.char_count(line) <= 60
+        }
         assert text.contains("dest")
     }
 }
@@ -169,23 +172,6 @@ test "color Unicode graph paints a moving pulse mark" {
     }
 }
 
-test "viewport clips a tall graph to the requested height" {
-    let frame = "one\ntwo\nthree\nfour\nfive\n"
-    let clipped = viewport(frame, 3, 1)
-    assert clipped.contains("two")
-    assert clipped.contains("four")
-    assert !clipped.contains("one")
-    assert !clipped.contains("five")
-}
-
-test "clip_width keeps ANSI color and cuts visible columns" {
-    let painted = btraceroute.style.paint(true, btraceroute.style.BONE, "abcdefghij")
-    let clipped = clip_width(painted, 4)
-    assert clipped.contains("abcd")
-    assert !clipped.contains("efgh")
-    assert clipped.contains("\u{1b}")
-}
-
 test "TCP Unicode and ASCII graphs show protocol and port in the header" {
     let hops: Vec<btrace.probe_io.ScriptHop> = []
     hops.push(hop(1, btrace.model.ipv4(0x0a000001), .TimeExceeded))
@@ -208,6 +194,45 @@ test "TCP Unicode and ASCII graphs show protocol and port in the header" {
         assert uni.contains("IPv4")
         let ascii = render(result.graph, "tcp.diamond", mut cache, Options { ascii: true, color: false, width: 80, dns: false, proto_label: "TCP port 80 IPv4" })
         assert ascii.contains("TCP port 80")
-        assert ascii.contains("|")
+        assert ascii.contains("+")
     }
+}
+
+test "a short window scrolls the body between a fixed header and footer" {
+    let hops: Vec<btrace.probe_io.ScriptHop> = []
+    for i in 1..20 {
+        hops.push(hop(i.to_u8(), btrace.model.ipv4(0x0a000100 + i.to_u32()), .TimeExceeded))
+    }
+    hops.push(hop(20, btrace.model.ipv4(0x0a000401), .Destination))
+    let topo = btrace.probe_io.Topology { src: btrace.model.ipv4(0x0a000002), hops }
+    let cfg = btrace.model.Config.default()
+    cfg.flows = 1
+    cfg.probes = 1
+    cfg.wait_ns = 1_000_000
+    provide { std.sys.Clock.Live, btrace.probe_io.ProbeIo.Fake(btrace.probe_io.fake_shared(topo, .Udp, btrace.model.ipv4(0x0a000401))), btraceroute.rdns.NameSys } {
+        let result = btrace.engine.trace_flows(btrace.model.ipv4(0x0a000401), cfg)?
+        let cache = btraceroute.rdns.Cache.new()
+        let opt = Options.default()
+        opt.height = 14
+        opt.footer = "q quit"
+        let top = render(result.graph, "tall.test", mut cache, opt)
+        assert top.lines().len() == 14
+        assert top.contains("tall.test")
+        assert top.contains("10.0.1.1 ")
+        assert !top.contains("10.0.4.1")
+        assert top.contains("↓ 11 rows")
+        opt.scroll = 1_000
+        let end = render(result.graph, "tall.test", mut cache, opt)
+        assert end.lines().len() == 14
+        assert end.contains("tall.test")
+        assert end.contains("10.0.4.1")
+        assert end.contains("↓ 0 rows")
+    }
+}
+
+test "control characters in a hostname cannot reach the terminal" {
+    let g = btraceroute.grid.Grid.new(20, 1)
+    let _ = btraceroute.grid.put(mut g, 0, 0, "evil\u{1b}[2Jhost", .Bone, false)
+    let text = btraceroute.grid.to_text(g, false)
+    assert text == "evil?[2Jhost\n"
 }

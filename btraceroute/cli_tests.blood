@@ -99,10 +99,9 @@ test "CLI parses live graph, text, and ASCII flags" {
     assert b.plain
 }
 
-test "CLI parses --graphics and --snapshot" {
-    let a = parse(["--graphics", "kitty", "--snapshot", "/tmp/trace.png", "127.0.0.1"])?
+test "CLI parses --graphics" {
+    let a = parse(["--graphics", "kitty", "127.0.0.1"])?
     assert a.graphics == "kitty"
-    assert a.snapshot == "/tmp/trace.png"
     let cfg = to_config(a)?
     assert cfg.flows == 6
     let bad = parse(["--graphics", "sixel", "127.0.0.1"])?
@@ -110,15 +109,9 @@ test "CLI parses --graphics and --snapshot" {
     assert err.is_err()
 }
 
-test "CLI parses --export-gif, --gif-speed, and --no-pulse" {
-    let a = parse(["--export-gif", "/tmp/trace.gif", "--gif-speed", "2.0", "--no-pulse", "--snapshot", "trace.svg", "127.0.0.1"])?
-    assert a.export_gif == "/tmp/trace.gif"
-    assert a.gif_speed == 2.0
+test "CLI parses --no-pulse and refuses the removed export flags" {
+    let a = parse(["--no-pulse", "127.0.0.1"])?
     assert a.no_pulse
-    assert a.snapshot == "trace.svg"
-    let cfg = to_config(a)?
-    assert cfg.flows == 6
-    let slow = parse(["--gif-speed", "0", "127.0.0.1"])?
-    let bad = try to_config(slow)
-    assert bad.is_err()
+    assert (try parse(["--snapshot", "trace.png", "127.0.0.1"])).is_err()
+    assert (try parse(["--export-gif", "trace.gif", "127.0.0.1"])).is_err()
 }

@@ -1,0 +1,1410 @@
+namespace btraceroute.layout
+
+/// Palette role of a run of text or a line cell.
+@derive(Copy, Eq)
+pub enum Tone {
+    Bone
+    Ash
+    Ember
+    Crimson
+    Scarlet
+    Blood
+}
+
+/// Text run with one tone.
+pub struct Span {
+    pub text: str
+    pub tone: Tone
+}
+
+/// How a drop is painted.
+@derive(Copy)
+pub struct Mark {
+    pub tone: Tone
+    pub loss_pct: f64
+    pub source: bool
+    pub dest: bool
+}
+
+/// Words and drop state of one graph node before they are fitted to a width.
+pub struct Label {
+    pub mark: Mark
+    pub rtt_ns: u64
+    pub title: str
+    pub alt: str
+    pub title_tone: Tone
+    /// Narrowest useful title.
+    pub floor: u64
+    pub sub: Vec<Span>
+    /// Extra lines under the statistics, already fitted. Used by rosters.
+    pub more: Vec<Vec<Span>>
+}
+
+/// Terminal space offered to `plan`.
+@derive(Copy)
+pub struct Space {
+    pub cols: u64
+    /// Rows for the graph body. `0` means unlimited.
+    pub rows: u64
+    /// Columns between a node's anchor and its text.
+    pub lead: u64
+    /// Smallest channel, in rows, below a row whose links bend.
+    pub bend: u64
+}
+
+/// Sentinel graph id carried by items that only route a link past a row.
+pub const ROUTE: u64 = std.u64.MAX
+
+/// One placed node, or one routing point of a link that passes a row.
+pub struct Item {
+    /// Graph node id. A roster uses its first member.
+    pub node: u64
+    pub mark: Mark
+    pub row: u64
+    pub x: u64
+    pub width: u64
+    pub lines: Vec<Vec<Span>>
+}
+
+/// Link between items of adjacent rows.
+@derive(Copy)
+pub struct Link {
+    pub from: u64
+    pub to: u64
+    pub flows: u64
+    pub loss_pct: f64
+    /// Channel line used by the box-drawing painter.
+    pub track: u64
+}
+
+/// One horizontal band of items.
+pub struct Row {
+    pub items: Vec<u64>
+    pub y: u64
+    pub h: u64
+    pub hop: str
+    /// Channel height below this row, and how many of those lines carry horizontal runs.
+    pub gap: u64
+    pub tracks: u64
+}
+
+/// Finished layout in terminal cells. The hop gutter starts at column `x`.
+pub struct Plan {
+    pub items: Vec<Item>
+    pub rows: Vec<Row>
+    pub links: Vec<Link>
+    pub x: u64
+    pub w: u64
+    pub h: u64
+}
+
+priv const GUTTER_GAP: u64 = 2
+priv const ITEM_GAP: u64 = 3
+priv const NAME_FLOOR: u64 = 20
+
+/// Staggered rows one hop may use before it folds into a roster.
+priv const MAX_SPLIT: u64 = 2
+
+priv const NO_MARK: Mark = Mark { tone: .Crimson, loss_pct: 0.0, source: false, dest: false }
+
+/// Graph after silent runs collapse and loop-closing edges are set aside.
+priv struct View {
+    members: Vec<Vec<u64>>
+    first: Vec<u8>
+    last: Vec<u8>
+    links: Vec<Link>
+    layer: Vec<u64>
+}
+
+/// Lowest TTL at which `node` answered. The source is `0`.
+pub fn min_ttl(node: btrace.graph.Node) -> u8 {
+    if node.kind is .Source || node.ttls.len() == 0 {
+        return 0
+    }
+    let best = node.ttls[0]
+    for t in node.ttls {
+        if t < best {
+            best = t
+        }
+    }
+    best
+}
+
+/// Hop number of the row that shows `node`. Links only point down, so a node that answered at several TTLs sits at the last one.
+priv fn row_ttl(node: btrace.graph.Node, graph: btrace.graph.PathGraph) -> u8 {
+    let best = min_ttl(node)
+    if is_loop(node, graph) {
+        return best
+    }
+    for t in node.ttls {
+        if t > best {
+            best = t
+        }
+    }
+    best
+}
+
+/// Glyph for a drop: its fill follows the share of probes that were answered.
+pub fn drop_mark(mark: Mark, ascii: bool) -> str {
+    if mark.source {
+        if ascii { "@" } else { "◉" }
+    } else if mark.loss_pct <= 0.0 {
+        if ascii { "O" } else { "●" }
+    } else if mark.loss_pct <= 25.0 {
+        if ascii { "o" } else { "◕" }
+    } else if mark.loss_pct <= 60.0 {
+        if ascii { "=" } else { "◑" }
+    } else if mark.loss_pct < 100.0 {
+        if ascii { "." } else { "◔" }
+    } else if ascii {
+        "x"
+    } else {
+        "○"
+    }
+}
+
+/// Compact RTT text: `0.42ms`, `13.4ms`, `142ms`.
+pub fn rtt_text(ns: u64) -> str {
+    let s = ""
+    if ns >= 99_950_000 {
+        s.push_u64((ns + 500_000) / 1_000_000)
+    } else if ns >= 9_995_000 {
+        let tenths = (ns + 50_000) / 100_000
+        s.push_u64(tenths / 10)
+        s.push(".")
+        s.push_u64(tenths % 10)
+    } else {
+        let cents = (ns + 5_000) / 10_000
+        s.push_u64(cents / 100)
+        s.push(if cents % 100 < 10 { ".0" } else { "." })
+        s.push_u64(cents % 100)
+    }
+    s.push("ms")
+    s
+}
+
+/// Compact flow list: `f0-2,5`, a count when the list is long, or nothing when every flow is present.
+pub fn flows_text(flows: Vec<u64>, total: u64) -> str {
+    if flows.len() == 0 || flows.len() >= total {
+        return ""
+    }
+    let xs = flows.clone()
+    xs.sort()
+    let s = "f"
+    let i: u64 = 0
+    while i < xs.len() {
+        let end = i
+        while end + 1 < xs.len() && xs[end + 1] == xs[end] + 1 {
+            end += 1
+        }
+        if i > 0 {
+            s.push(",")
+        }
+        s.push_u64(xs[i])
+        if end > i {
+            s.push(if end == i + 1 { "," } else { "-" })
+            s.push_u64(xs[end])
+        }
+        i = end + 1
+    }
+    if s.len() <= 10 {
+        return s
+    }
+    let n = ""
+    n.push_u64(xs.len())
+    n.push(" flows")
+    n
+}
+
+/// Shorten `text` to `max` characters, ending in `…` or `..`.
+pub fn ellipsize(text: str, max: u64, ascii: bool) -> str {
+    if std.text.char_count(text) <= max {
+        return text.clone()
+    }
+    let mark = if ascii { ".." } else { "…" }
+    let mark_w = std.text.char_count(mark)
+    if max <= mark_w {
+        return if max == 0 { "" } else if ascii { "." } else { "…" }
+    }
+    let at: u64 = 0
+    for _ in 0..max - mark_w {
+        at = btraceroute.font.next_code(text, at).1
+    }
+    let s = text[0..at].clone()
+    s.push(mark)
+    s
+}
+
+priv fn spans_width(spans: Vec<Span>) -> u64 {
+    let n: u64 = 0
+    for s in spans {
+        n += std.text.char_count(s.text)
+    }
+    n
+}
+
+priv fn clip_spans(spans: Vec<Span>, max: u64, ascii: bool) -> Vec<Span> {
+    let out: Vec<Span> = []
+    let left = max
+    for s in spans {
+        let n = std.text.char_count(s.text)
+        if n <= left {
+            out.push(s.clone())
+            left -= n
+        } else {
+            // Drop fields that do not fit whole, with the separator before them.
+            if out.len() == 0 {
+                out.push(Span { text: ellipsize(s.text, left, ascii), tone: s.tone })
+            } else if out[out.len() - 1].text == "  " {
+                out.truncate(out.len() - 1)
+            }
+            break
+        }
+    }
+    out
+}
+
+priv fn label_width(label: Label, inline: bool) -> u64 {
+    let title = std.text.char_count(label.title) + std.text.char_count(label.alt)
+    let sub = spans_width(label.sub)
+    if inline {
+        return if sub == 0 { title } else { title + 2 + sub }
+    }
+    let best = if title > sub { title } else { sub }
+    for line in label.more {
+        let n = spans_width(line)
+        if n > best {
+            best = n
+        }
+    }
+    best
+}
+
+priv fn label_floor(label: Label, inline: bool) -> u64 {
+    if label.more.len() > 0 {
+        return label_width(label, inline)
+    }
+    if inline { label.floor + 2 + spans_width(label.sub) } else { label.floor }
+}
+
+priv fn fit_label(label: Label, width: u64, inline: bool, ascii: bool) -> Vec<Vec<Span>> {
+    let sub_w = spans_width(label.sub)
+    let title_w = if inline && sub_w > 0 { if width > sub_w + 2 { width - sub_w - 2 } else { 1 } } else { width }
+    let whole = std.text.char_count(label.title) + std.text.char_count(label.alt)
+    let title: Vec<Span> = [Span { text: ellipsize(label.title, title_w, ascii), tone: label.title_tone }]
+    if whole <= title_w && label.alt.len() > 0 {
+        title.push(Span { text: label.alt.clone(), tone: .Ash })
+    }
+    if inline {
+        if sub_w > 0 {
+            title.push(Span { text: "  ", tone: .Ash })
+            for s in label.sub {
+                title.push(s.clone())
+            }
+        }
+        return [title]
+    }
+    let lines: Vec<Vec<Span>> = [title, clip_spans(label.sub, width, ascii)]
+    for line in label.more {
+        lines.push(line.clone())
+    }
+    lines
+}
+
+priv fn degree(links: Vec<Link>, id: u64, outgoing: bool) -> u64 {
+    let n: u64 = 0
+    for l in links {
+        if (outgoing && l.from == id) || (!outgoing && l.to == id) {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn silent_ttls(graph: btrace.graph.PathGraph) -> Vec<bool> {
+    let quiet = Vec.filled(256, true)
+    for n in graph.nodes {
+        if !(n.kind is .Silent) {
+            for t in n.ttls {
+                quiet[t.to_u64()] = false
+            }
+        }
+    }
+    quiet
+}
+
+/// Edges that close a loop under a depth-first walk from the source.
+priv fn back_edges(links: Vec<Link>, n: u64) -> Vec<bool> {
+    let back = Vec.filled(links.len(), false)
+    let color: Vec<u64> = Vec.filled(n, 0)
+    for start in 0..n {
+        if color[start] != 0 {
+            continue
+        }
+        let stack: Vec<u64> = [start]
+        let next: Vec<u64> = [0]
+        color[start] = 1
+        while stack.len() > 0 {
+            let top = stack.len() - 1
+            let u = stack[top]
+            let i = next[top]
+            if i >= links.len() {
+                color[u] = 2
+                stack.truncate(top)
+                next.truncate(top)
+                continue
+            }
+            next[top] = i + 1
+            if links[i].from != u {
+                continue
+            }
+            let v = links[i].to
+            if color[v] == 1 {
+                back[i] = true
+            } else if color[v] == 0 {
+                color[v] = 1
+                stack.push(v)
+                next.push(0)
+            }
+        }
+    }
+    back
+}
+
+/// Collapse all-silent TTL runs, drop loop-closing edges, and layer by longest path.
+priv fn view_of(graph: btrace.graph.PathGraph) -> View {
+    let n = graph.nodes.len()
+    let raw: Vec<Link> = []
+    for e in graph.edges {
+        raw.push(Link { from: e.from, to: e.to, flows: e.flows.len(), loss_pct: e.loss_pct, track: 0 })
+    }
+    let quiet = silent_ttls(graph)
+    let root: Vec<u64> = []
+    let last: Vec<u8> = []
+    for node in graph.nodes {
+        root.push(node.id)
+        last.push(min_ttl(node))
+    }
+    for l in raw {
+        let a = graph.nodes[l.from]
+        let b = graph.nodes[l.to]
+        if a.kind is .Silent && b.kind is .Silent {
+            let ta = min_ttl(a)
+            let tb = min_ttl(b)
+            if quiet[ta.to_u64()] && quiet[tb.to_u64()] && degree(raw, l.from, true) == 1 && degree(raw, l.to, false) == 1 {
+                let r = root[l.from]
+                root[l.to] = r
+                if tb > last[r] {
+                    last[r] = tb
+                }
+            }
+        }
+    }
+    let slot: Vec<u64> = Vec.filled(n, 0)
+    let members: Vec<Vec<u64>> = []
+    let starts: Vec<u8> = []
+    let ends: Vec<u8> = []
+    for i in 0..n {
+        if root[i] == i {
+            slot[i] = members.len()
+            members.push([i])
+            let hop = row_ttl(graph.nodes[i], graph)
+            starts.push(hop)
+            ends.push(if last[i] > hop { last[i] } else { hop })
+        } else {
+            slot[i] = slot[root[i]]
+        }
+    }
+    let kept: Vec<Link> = []
+    for l in raw {
+        let a = slot[l.from]
+        let b = slot[l.to]
+        if a != b {
+            kept.push(Link { from: a, to: b, flows: l.flows, loss_pct: l.loss_pct, track: 0 })
+        }
+    }
+    let back = back_edges(kept, members.len())
+    let links: Vec<Link> = []
+    for i in 0..kept.len() {
+        if !back[i] {
+            links.push(kept[i])
+        }
+    }
+    let layer: Vec<u64> = Vec.filled(members.len(), 0)
+    for _ in 0..members.len() {
+        let moved = false
+        for l in links {
+            if layer[l.to] < layer[l.from] + 1 {
+                layer[l.to] = layer[l.from] + 1
+                moved = true
+            }
+        }
+        if !moved {
+            break
+        }
+    }
+    View { members, first: starts, last: ends, links, layer }
+}
+
+/// Fold every node of each listed layer into one roster node.
+priv fn fold_layers(view: View, wide: Vec<u64>) -> View {
+    let slot: Vec<u64> = []
+    let out = View { members: [], first: [], last: [], links: [], layer: [] }
+    let roster: Map<u64, u64> = Map.new()
+    for i in 0..view.members.len() {
+        let l = view.layer[i]
+        if wide.contains(l) && roster.get_cloned(l) is .Some(at) {
+            for m in view.members[i] {
+                out.members[at].push(m)
+            }
+            if view.first[i] < out.first[at] {
+                out.first[at] = view.first[i]
+            }
+            if view.last[i] > out.last[at] {
+                out.last[at] = view.last[i]
+            }
+            slot.push(at)
+            continue
+        }
+        if wide.contains(l) {
+            roster.insert(l, out.members.len())
+        }
+        slot.push(out.members.len())
+        out.members.push(view.members[i].clone())
+        out.first.push(view.first[i])
+        out.last.push(view.last[i])
+        out.layer.push(l)
+    }
+    for l in view.links {
+        join_link(mut out.links, slot[l.from], slot[l.to], l.flows, l.loss_pct)
+    }
+    out
+}
+
+priv fn pad_span(width: u64, used: u64) -> Span {
+    let s = ""
+    for _ in used..width {
+        s.push(" ")
+    }
+    Span { text: s, tone: .Ash }
+}
+
+/// Label of a hop with too many routers to wire one by one: a summary, then every router in columns.
+priv fn roster_label(members: Vec<u64>, labels: Vec<Label>, cols: u64, ascii: bool) -> Label {
+    let quiet: u64 = 0
+    let lo = std.u64.MAX
+    let hi: u64 = 0
+    let loss: f64 = 0.0
+    let name_w: u64 = 0
+    for m in members {
+        let l = labels[m]
+        if l.rtt_ns == 0 {
+            quiet += 1
+        } else {
+            if l.rtt_ns < lo {
+                lo = l.rtt_ns
+            }
+            if l.rtt_ns > hi {
+                hi = l.rtt_ns
+            }
+        }
+        loss += l.mark.loss_pct
+        let n = std.text.char_count(l.title)
+        if n > name_w {
+            name_w = n
+        }
+    }
+    let room = cols
+    if name_w + 4 > room {
+        name_w = if room > 12 { room - 4 } else { 8 }
+    }
+    let cells: Vec<Vec<Span>> = []
+    let wide: u64 = 0
+    for m in members {
+        let l = labels[m]
+        let name = ellipsize(l.title, name_w, ascii)
+        let cell: Vec<Span> = [Span { text: drop_mark(l.mark, ascii), tone: l.mark.tone }, Span { text: " ", tone: .Ash }, Span { text: name.clone(), tone: l.title_tone }]
+        if l.sub.len() > 0 {
+            cell.push(pad_span(name_w + 2, std.text.char_count(name)))
+            let left = if room > name_w + 4 { room - name_w - 4 } else { 0 }
+            for s in clip_spans(l.sub, left, ascii) {
+                cell.push(s.clone())
+            }
+        }
+        let w = spans_width(cell)
+        if w > wide {
+            wide = w
+        }
+        cells.push(cell)
+    }
+    let across = if room > wide { (room + ITEM_GAP) / (wide + ITEM_GAP) } else { 1 }
+    let more: Vec<Vec<Span>> = []
+    for i in 0..cells.len() {
+        if i % across == 0 {
+            more.push([])
+        }
+        let row = more.len() - 1
+        if i % across > 0 {
+            more[row].push(pad_span(wide + ITEM_GAP, spans_width(cells[i - 1])))
+        }
+        for s in cells[i] {
+            more[row].push(s.clone())
+        }
+    }
+    let title = ""
+    title.push_u64(members.len() - quiet)
+    title.push(" routers")
+    if quiet > 0 {
+        title.push(", ")
+        title.push_u64(quiet)
+        title.push(" silent")
+    }
+    let sub: Vec<Span> = []
+    if hi > 0 {
+        let span = rtt_text(lo)
+        if hi > lo {
+            span.push(if ascii { " to " } else { " – " })
+            span.push(rtt_text(hi))
+        }
+        add_part(mut sub, span, .Ash)
+    }
+    let mean = loss / members.len().to_f64()
+    let n = title.len()
+    Label { mark: Mark { tone: link_tone(mean), loss_pct: mean, source: false, dest: false }, rtt_ns: hi, title, alt: "", title_tone: .Bone, floor: n, sub, more }
+}
+
+/// Items and links after long links are split into one routing point per row.
+priv struct Net {
+    items: Vec<Item>
+    links: Vec<Link>
+    rows: Vec<Vec<u64>>
+}
+
+priv fn join_link(mut links: Vec<Link>, from: u64, to: u64, flows: u64, loss_pct: f64) {
+    for i in 0..links.len() {
+        if links[i].from == from && links[i].to == to {
+            let l = links[i]
+            l.flows += flows
+            if loss_pct < l.loss_pct {
+                l.loss_pct = loss_pct
+            }
+            links[i] = l
+            return
+        }
+    }
+    links.push(Link { from, to, flows, loss_pct, track: 0 })
+}
+
+/// Links into one target share routing points, so a merge reads as one line.
+priv fn net_of(view: View, row_of: Vec<u64>, seq: Vec<u64>) -> Net {
+    let depth: u64 = 0
+    for r in row_of {
+        if r + 1 > depth {
+            depth = r + 1
+        }
+    }
+    let items: Vec<Item> = []
+    let keys: Vec<u64> = []
+    let count = view.members.len()
+    for i in 0..count {
+        items.push(Item { node: view.members[i][0], mark: NO_MARK, row: row_of[i], x: 0, width: 0, lines: [] })
+        keys.push(seq[i])
+    }
+    let route: Vec<u64> = Vec.filled(count * depth, ROUTE)
+    let links: Vec<Link> = []
+    for l in view.links {
+        let prev = l.from
+        for r in row_of[l.from] + 1..row_of[l.to] {
+            let key = l.to * depth + r
+            if route[key] == ROUTE {
+                route[key] = items.len()
+                items.push(Item { node: ROUTE, mark: NO_MARK, row: r, x: 0, width: 0, lines: [] })
+                keys.push(seq[l.to])
+            }
+            join_link(mut links, prev, route[key], l.flows, l.loss_pct)
+            prev = route[key]
+        }
+        join_link(mut links, prev, l.to, l.flows, l.loss_pct)
+    }
+    let rows: Vec<Vec<u64>> = []
+    for r in 0..depth {
+        let row: Vec<u64> = []
+        for i in 0..items.len() {
+            if items[i].row == r {
+                row.push(i)
+            }
+        }
+        rows.push(stable_by(row, keys))
+    }
+    Net { items, links, rows }
+}
+
+priv fn stable_by(ids: Vec<u64>, keys: Vec<u64>) -> Vec<u64> {
+    let out = ids.clone()
+    for i in 1..out.len() {
+        let j = i
+        while j > 0 && keys[out[j]] < keys[out[j - 1]] {
+            let t = out[j]
+            out[j] = out[j - 1]
+            out[j - 1] = t
+            j -= 1
+        }
+    }
+    out
+}
+
+priv fn stable_by_f64(ids: Vec<u64>, keys: Vec<f64>) -> Vec<u64> {
+    let out = ids.clone()
+    for i in 1..out.len() {
+        let j = i
+        while j > 0 && keys[out[j]] < keys[out[j - 1]] {
+            let t = out[j]
+            out[j] = out[j - 1]
+            out[j - 1] = t
+            j -= 1
+        }
+    }
+    out
+}
+
+priv fn positions(rows: Vec<Vec<u64>>, n: u64) -> Vec<u64> {
+    let pos: Vec<u64> = Vec.filled(n, 0)
+    for row in rows {
+        for i in 0..row.len() {
+            pos[row[i]] = i
+        }
+    }
+    pos
+}
+
+priv fn crossings(net: Net, rows: Vec<Vec<u64>>) -> u64 {
+    let pos = positions(rows, net.items.len())
+    let n: u64 = 0
+    for i in 0..net.links.len() {
+        let a = net.links[i]
+        for j in i + 1..net.links.len() {
+            let b = net.links[j]
+            if net.items[a.from].row == net.items[b.from].row {
+                let left = pos[a.from] < pos[b.from] && pos[a.to] > pos[b.to]
+                let right = pos[a.from] > pos[b.from] && pos[a.to] < pos[b.to]
+                if left || right {
+                    n += 1
+                }
+            }
+        }
+    }
+    n
+}
+
+priv fn mean_neighbor(net: Net, id: u64, at: Vec<f64>, above: bool, own: f64) -> f64 {
+    let sum: f64 = 0.0
+    let n: f64 = 0.0
+    for l in net.links {
+        if above && l.to == id {
+            sum += at[l.from]
+            n += 1.0
+        }
+        if !above && l.from == id {
+            sum += at[l.to]
+            n += 1.0
+        }
+    }
+    if n == 0.0 { own } else { sum / n }
+}
+
+/// Barycenter sweeps. The order with the fewest crossings wins; ties keep the earlier one.
+priv fn order_rows(net: Net) -> Vec<Vec<u64>> {
+    let best = net.rows.clone()
+    let best_n = crossings(net, best)
+    let cur = best.clone()
+    for sweep in 0..8 {
+        if best_n == 0 {
+            break
+        }
+        let down = sweep % 2 == 0
+        for k in 0..cur.len() {
+            let r = if down { k } else { cur.len() - 1 - k }
+            let pos = positions(cur, net.items.len())
+            let at: Vec<f64> = []
+            for p in pos {
+                at.push(p.to_f64())
+            }
+            let keys = at.clone()
+            for id in cur[r] {
+                keys[id] = mean_neighbor(net, id, at, down, at[id])
+            }
+            cur[r] = stable_by_f64(cur[r], keys)
+        }
+        let n = crossings(net, cur)
+        if n < best_n {
+            best_n = n
+            best = cur.clone()
+        }
+    }
+    best
+}
+
+priv fn step(item: Item, lead: u64) -> u64 {
+    if item.node == ROUTE { 2 } else { lead + item.width + ITEM_GAP }
+}
+
+priv fn row_width(items: Vec<Item>, row: Vec<u64>, lead: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..row.len() {
+        let it = items[row[i]]
+        n += if i + 1 < row.len() { step(it, lead) } else if it.node == ROUTE { 1 } else { lead + it.width }
+    }
+    n
+}
+
+/// `labels` is indexed by item id. Give every label in `row` the widest shared cap that still fits `cols`.
+priv fn size_row(mut items: Vec<Item>, row: Vec<u64>, labels: Vec<Label>, lead: u64, cols: u64, inline: bool) -> bool {
+    let most: u64 = 0
+    let least = std.u64.MAX
+    for id in row {
+        if items[id].node != ROUTE {
+            let w = label_width(labels[id], inline)
+            let f = label_floor(labels[id], inline)
+            if w > most {
+                most = w
+            }
+            if f < least {
+                least = f
+            }
+        }
+    }
+    let cap = most
+    loop {
+        for id in row {
+            if items[id].node != ROUTE {
+                let w = label_width(labels[id], inline)
+                let f = label_floor(labels[id], inline)
+                let capped = if w < cap { w } else { cap }
+                items[id].width = if capped < f { if f < w { f } else { w } } else { capped }
+            }
+        }
+        if row_width(items, row, lead) <= cols {
+            break true
+        }
+        if cap <= least || cap == 0 {
+            break false
+        }
+        cap -= 1
+    }
+}
+
+/// Least-squares positions for one ordered row: keeps the order, the spacing, and `[0, cols)`.
+priv fn settle(items: Vec<Item>, row: Vec<u64>, want: Vec<f64>, lead: u64, cols: u64) -> Vec<f64> {
+    let offs: Vec<f64> = []
+    let off: u64 = 0
+    for id in row {
+        offs.push(off.to_f64())
+        off += step(items[id], lead)
+    }
+    let sums: Vec<f64> = []
+    let counts: Vec<f64> = []
+    for i in 0..row.len() {
+        sums.push(want[row[i]] - offs[i])
+        counts.push(1.0)
+        while sums.len() > 1 && sums[sums.len() - 2] / counts[counts.len() - 2] > sums[sums.len() - 1] / counts[counts.len() - 1] {
+            let k = sums.len() - 1
+            sums[k - 1] = sums[k - 1] + sums[k]
+            counts[k - 1] = counts[k - 1] + counts[k]
+            sums.truncate(k)
+            counts.truncate(k)
+        }
+    }
+    let used = row_width(items, row, lead)
+    let slack = if cols > used { (cols - used).to_f64() } else { 0.0 }
+    let out: Vec<f64> = []
+    for b in 0..sums.len() {
+        let y = std.f64.clamp(sums[b] / counts[b], 0.0, slack)
+        for _ in 0..counts[b].to_u64() {
+            out.push(y + offs[out.len()])
+        }
+    }
+    out
+}
+
+priv fn place_x(mut net: Net, lead: u64, cols: u64) {
+    let at: Vec<f64> = Vec.filled(net.items.len(), cols.to_f64() / 2.0)
+    for row in net.rows {
+        let xs = settle(net.items, row, at, lead, cols)
+        for i in 0..row.len() {
+            at[row[i]] = xs[i]
+        }
+    }
+    let depth = net.rows.len()
+    for sweep in 0..12 {
+        for k in 0..depth {
+            let r = if sweep % 2 == 0 { k } else { depth - 1 - k }
+            let want = at.clone()
+            for id in net.rows[r] {
+                let up = mean_neighbor(net, id, at, true, at[id])
+                let down = mean_neighbor(net, id, at, false, at[id])
+                want[id] = if sweep >= 8 { (up + down) / 2.0 } else if sweep % 2 == 0 { up } else { down }
+            }
+            let xs = settle(net.items, net.rows[r], want, lead, cols)
+            for i in 0..xs.len() {
+                at[net.rows[r][i]] = xs[i]
+            }
+        }
+    }
+    for i in 0..net.items.len() {
+        net.items[i].x = std.f64.round(std.f64.max(at[i], 0.0)).to_u64()
+    }
+    // Rounding can leave neighbours one column too close; push them right again.
+    for row in net.rows {
+        for i in 1..row.len() {
+            let floor = net.items[row[i - 1]].x + step(net.items[row[i - 1]], lead)
+            if net.items[row[i]].x < floor {
+                net.items[row[i]].x = floor
+            }
+        }
+    }
+    for pass in 0..4 {
+        straighten(mut net, lead, cols, pass % 2 == 0)
+    }
+}
+
+/// Slide items a few columns onto a neighbour's column where there is room, so near-vertical links become vertical.
+priv fn straighten(mut net: Net, lead: u64, cols: u64, down: bool) {
+    for k in 0..net.rows.len() {
+        let r = if down { k } else { net.rows.len() - 1 - k }
+        let row = net.rows[r].clone()
+        for i in 0..row.len() {
+            let id = row[i]
+            let x = net.items[id].x
+            let lo = if i == 0 { 0 } else { net.items[row[i - 1]].x + step(net.items[row[i - 1]], lead) }
+            let own = net.items[id]
+            let hi = if i + 1 < row.len() {
+                let right = net.items[row[i + 1]].x
+                let need = step(own, lead)
+                if right > need { right - need } else { 0 }
+            } else {
+                let need = if own.node == ROUTE { 1 } else { lead + own.width }
+                if cols > need { cols - need } else { 0 }
+            }
+            let target = x
+            let near: u64 = 4
+            for l in net.links {
+                let other = if down && l.to == id { l.from } else if !down && l.from == id { l.to } else { ROUTE }
+                if other != ROUTE {
+                    let ox = net.items[other].x
+                    let gap = if ox > x { ox - x } else { x - ox }
+                    if gap < near && ox >= lo && ox <= hi {
+                        near = gap
+                        target = ox
+                    }
+                }
+            }
+            net.items[id].x = target
+        }
+    }
+}
+
+/// Sources whose links share one horizontal run: a fan-out, or every single link into one target.
+priv fn bundles(net: Net, row: Vec<u64>) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    let into: Vec<u64> = []
+    for id in row {
+        let bends = false
+        let n: u64 = 0
+        let target = ROUTE
+        for l in net.links {
+            if l.from == id {
+                n += 1
+                target = l.to
+                if net.items[l.to].x != net.items[id].x {
+                    bends = true
+                }
+            }
+        }
+        if !bends {
+            continue
+        }
+        let key = if n == 1 { target } else { ROUTE }
+        let joined = false
+        for i in 0..out.len() {
+            if key != ROUTE && into[i] == key {
+                out[i].push(id)
+                joined = true
+            }
+        }
+        if !joined {
+            out.push([id])
+            into.push(key)
+        }
+    }
+    out
+}
+
+/// Columns covered by the horizontal run of `bundle`.
+priv fn reach(net: Net, bundle: Vec<u64>) -> (u64, u64) {
+    let lo = std.u64.MAX
+    let hi: u64 = 0
+    for l in net.links {
+        if bundle.contains(l.from) {
+            for x in [net.items[l.from].x, net.items[l.to].x] {
+                if x < lo {
+                    lo = x
+                }
+                if x > hi {
+                    hi = x
+                }
+            }
+        }
+    }
+    (lo, hi)
+}
+
+/// True when a link of `bundle` lands in a column where `other` leaves its row.
+priv fn lands_under(net: Net, bundle: Vec<u64>, other: Vec<u64>) -> bool {
+    for l in net.links {
+        if bundle.contains(l.from) {
+            for id in other {
+                if net.items[l.to].x == net.items[id].x {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Assign channel lines below each row so horizontal runs never share cells. Returns lines used per row.
+priv fn assign_tracks(mut net: Net) -> Vec<u64> {
+    let used: Vec<u64> = []
+    for row in net.rows {
+        let left = bundles(net, row)
+        let track: u64 = 0
+        while left.len() > 0 {
+            let taken: Vec<(u64, u64)> = []
+            let rest: Vec<Vec<u64>> = []
+            for i in 0..left.len() {
+                let r = reach(net, left[i])
+                let clear = true
+                for t in taken {
+                    if r.0 <= t.1 + 1 && t.0 <= r.1 + 1 {
+                        clear = false
+                    }
+                }
+                for j in 0..left.len() {
+                    if i != j && lands_under(net, left[i], left[j]) && !lands_under(net, left[j], left[i]) {
+                        clear = false
+                    }
+                }
+                if clear {
+                    taken.push(r)
+                    set_track(mut net.links, left[i], track)
+                } else {
+                    rest.push(left[i].clone())
+                }
+            }
+            if taken.len() == 0 {
+                // Circular column constraints: give the first bundle its own line and move on.
+                set_track(mut net.links, rest[0], track)
+                rest = rest.slice(1, rest.len())
+            }
+            left = rest
+            track += 1
+        }
+        used.push(track)
+    }
+    used
+}
+
+priv fn set_track(mut links: Vec<Link>, from: Vec<u64>, track: u64) {
+    for i in 0..links.len() {
+        if from.contains(links[i].from) {
+            links[i].track = track
+        }
+    }
+}
+
+priv fn hop_text(view: View, layer: u64, ascii: bool) -> str {
+    let lo: u8 = 255
+    let hi: u8 = 0
+    for i in 0..view.members.len() {
+        if view.layer[i] == layer {
+            let t = view.first[i]
+            if t < lo {
+                lo = t
+                hi = view.last[i]
+            } else if t == lo && view.last[i] > hi {
+                hi = view.last[i]
+            }
+        }
+    }
+    let s = ""
+    if lo == 0 {
+        return s
+    }
+    s.push_u64(lo.to_u64())
+    if hi > lo {
+        s.push(if ascii { "-" } else { "–" })
+        s.push_u64(hi.to_u64())
+    }
+    s
+}
+
+/// Channel height below a row that needs `lines` box-drawing tracks. Spare rows go to straight links first.
+priv fn channel(lines: u64, bend: u64, roomy: u64) -> u64 {
+    if lines == 0 {
+        return if roomy > 0 { 1 } else { 0 }
+    }
+    let base = if lines > bend { lines } else { bend }
+    if roomy > 1 { base + roomy - 1 } else { base }
+}
+
+/// Lay out `view`, or name the layers that must fold into rosters first.
+priv fn build(names: Vec<Label>, space: Space, view: View, compact: bool, ascii: bool) -> Result<Plan, Vec<u64>> {
+    let hops: Vec<str> = []
+    let layers: u64 = 0
+    for l in view.layer {
+        if l + 1 > layers {
+            layers = l + 1
+        }
+    }
+    let gutter: u64 = 1
+    for l in 0..layers {
+        let h = hop_text(view, l, ascii)
+        let n = std.text.char_count(h)
+        if n > gutter {
+            gutter = n
+        }
+        hops.push(h)
+    }
+    gutter += GUTTER_GAP
+    let cols = if space.cols > gutter + 8 { space.cols - gutter } else { 8 }
+
+    let labels: Vec<Label> = []
+    for m in view.members {
+        labels.push(if m.len() == 1 { names[m[0]].clone() } else { roster_label(m, names, if cols > space.lead { cols - space.lead } else { cols }, ascii) })
+    }
+
+    // Order once with whole layers, then split any layer that is too wide into staggered rows.
+    let seq: Vec<u64> = []
+    for i in 0..view.members.len() {
+        seq.push(i)
+    }
+    let first = net_of(view, view.layer, seq)
+    let ordered = order_rows(first)
+    let rank: Vec<u64> = Vec.filled(view.members.len(), 0)
+    for row in ordered {
+        let k: u64 = 0
+        for id in row {
+            if id < view.members.len() {
+                rank[id] = k
+                k += 1
+            }
+        }
+    }
+    let counts: Vec<u64> = Vec.filled(layers, 0)
+    for l in view.layer {
+        counts[l] = counts[l] + 1
+    }
+    let splits: Vec<u64> = Vec.filled(layers, 1)
+    let net = Net { items: [], links: [], rows: [] }
+    let layer_of_row: Vec<u64> = []
+    let inline: Vec<bool> = []
+    loop {
+        layer_of_row = []
+        let base: Vec<u64> = []
+        for l in 0..layers {
+            base.push(layer_of_row.len())
+            for _ in 0..splits[l] {
+                layer_of_row.push(l)
+            }
+        }
+        let row_of: Vec<u64> = []
+        for i in 0..view.members.len() {
+            let l = view.layer[i]
+            row_of.push(base[l] + rank[i] % splits[l])
+        }
+        net = net_of(view, row_of, rank)
+        net.rows = order_rows(net)
+        let again = false
+        let wide: Vec<u64> = []
+        inline = []
+        for r in 0..net.rows.len() {
+            let l = layer_of_row[r]
+            let one_line = compact && splits[l] == 1 && !has_more(net.rows[r], labels) && size_row(mut net.items, net.rows[r], labels, space.lead, cols, true)
+            inline.push(one_line)
+            if !one_line && !size_row(mut net.items, net.rows[r], labels, space.lead, cols, false) {
+                if counts[l] > MAX_SPLIT && splits[l] == MAX_SPLIT {
+                    wide.push(l)
+                } else if splits[l] < counts[l] && splits[l] < MAX_SPLIT {
+                    splits[l] = splits[l] + 1
+                    again = true
+                }
+            }
+        }
+        if wide.len() > 0 {
+            return .Err(wide)
+        }
+        if !again {
+            break
+        }
+    }
+
+    // Rows that cannot fit even when split keep their floor width and scroll sideways.
+    let need = cols
+    for row in net.rows {
+        let w = row_width(net.items, row, space.lead)
+        if w > need {
+            need = w
+        }
+    }
+    place_x(mut net, space.lead, need)
+    let tracks = assign_tracks(mut net)
+
+    let tall: Vec<u64> = []
+    let heights: u64 = 0
+    for r in 0..net.rows.len() {
+        let h: u64 = if inline[r] { 1 } else { 2 }
+        for id in net.rows[r] {
+            if id < labels.len() && !inline[r] && labels[id].more.len() + 2 > h {
+                h = labels[id].more.len() + 2
+            }
+        }
+        tall.push(h)
+        heights += h
+    }
+    let roomy = loop (level: u64 = 3) {
+        if level == 0 {
+            break 0
+        }
+        let total = heights
+        for r in 0..tracks.len() {
+            total += if r + 1 < tracks.len() { channel(tracks[r], space.bend, level) } else { 0 }
+        }
+        if space.rows == 0 && level == 1 {
+            break 0
+        }
+        if space.rows > 0 && total <= space.rows {
+            break level
+        }
+        continue(level - 1)
+    }
+    let rows: Vec<Row> = []
+    let y: u64 = 0
+    for r in 0..net.rows.len() {
+        let h = tall[r]
+        let gap = if r + 1 < net.rows.len() { channel(tracks[r], space.bend, roomy) } else { 0 }
+        let l = layer_of_row[r]
+        let hop = if r > 0 && layer_of_row[r - 1] == l { "" } else { hops[l].clone() }
+        rows.push(Row { items: net.rows[r].clone(), y, h, hop, gap, tracks: tracks[r] })
+        y += h + gap
+    }
+
+    // Shift everything so the drawing, gutter included, sits in the middle of the terminal.
+    let lo = std.u64.MAX
+    let hi: u64 = 0
+    for it in net.items {
+        if it.x < lo {
+            lo = it.x
+        }
+        let end = if it.node == ROUTE { it.x + 1 } else { it.x + space.lead + it.width }
+        if end > hi {
+            hi = end
+        }
+    }
+    let content = gutter + if hi > lo { hi - lo } else { 0 }
+    let x = if space.cols > content { (space.cols - content) / 2 } else { 0 }
+    for i in 0..net.items.len() {
+        let it = net.items[i].clone()
+        it.x = it.x - lo + gutter + x
+        if it.node != ROUTE {
+            it.lines = fit_label(labels[i], it.width, inline[it.row], ascii)
+            it.mark = labels[i].mark
+        }
+        net.items[i] = move it
+    }
+    .Ok(Plan { items: net.items, rows, links: net.links, x, w: x + content, h: y })
+}
+
+priv fn has_more(row: Vec<u64>, labels: Vec<Label>) -> bool {
+    for id in row {
+        if id < labels.len() && labels[id].more.len() > 0 {
+            return true
+        }
+    }
+    false
+}
+
+/// Fold layers until everything fits. Each round removes a wide layer, so this ends.
+priv fn settle_view(names: Vec<Label>, space: Space, move view: View, compact: bool, ascii: bool) -> Plan {
+    loop (cur: View = view) {
+        match build(names, space, cur, compact, ascii) {
+            .Ok(done) => {
+                break done
+            },
+            .Err(wide) => {
+                continue(fold_layers(cur, wide))
+            },
+        }
+    }
+}
+
+/// Lay `graph` out as a layered drawing. `labels` is indexed by graph node id.
+/// When the two-line form is taller than `space.rows`, rows with room put their statistics on the title line.
+pub fn plan(graph: btrace.graph.PathGraph, labels: Vec<Label>, space: Space, ascii: bool) -> Plan {
+    let view = view_of(graph)
+    let full = settle_view(labels, space, view.clone(), false, ascii)
+    if space.rows == 0 || full.h <= space.rows {
+        return full
+    }
+    let tight = settle_view(labels, space, view, true, ascii)
+    if tight.h < full.h { tight } else { full }
+}
+
+priv fn is_loop(node: btrace.graph.Node, graph: btrace.graph.PathGraph) -> bool {
+    for hit in graph.loops {
+        if hit.addr == node.addr {
+            return true
+        }
+    }
+    false
+}
+
+/// True when `node` never answered.
+priv fn is_silent(node: btrace.graph.Node) -> bool {
+    node.kind is .Silent || (node.recv == 0 && !(node.kind is .Source))
+}
+
+/// Loss shown by the drop fill of `node`.
+priv fn node_loss(node: btrace.graph.Node) -> f64 {
+    if is_silent(node) { 100.0 } else { node.loss_pct }
+}
+
+/// Tone of the drop for `node`.
+priv fn node_tone(node: btrace.graph.Node, graph: btrace.graph.PathGraph) -> Tone {
+    if node.kind is .Source {
+        .Bone
+    } else if is_silent(node) {
+        .Ash
+    } else if is_loop(node, graph) || node.loss_pct >= 50.0 {
+        .Blood
+    } else if node.kind is .Destination {
+        .Scarlet
+    } else if node.loss_pct > 0.0 {
+        .Ember
+    } else {
+        .Crimson
+    }
+}
+
+/// Tone of a link that lost `loss_pct` of its probes.
+pub fn link_tone(loss_pct: f64) -> Tone {
+    if loss_pct >= 100.0 {
+        .Ash
+    } else if loss_pct >= 50.0 {
+        .Blood
+    } else if loss_pct > 0.0 {
+        .Ember
+    } else {
+        .Crimson
+    }
+}
+
+priv fn add_part(mut sub: Vec<Span>, text: str, tone: Tone) {
+    if text.len() == 0 {
+        return
+    }
+    if sub.len() > 0 {
+        sub.push(Span { text: "  ", tone: .Ash })
+    }
+    sub.push(Span { text: text.clone(), tone })
+}
+
+priv fn stats_of(node: btrace.graph.Node, graph: btrace.graph.PathGraph, total: u64) -> Vec<Span> {
+    let sub: Vec<Span> = []
+    if node.kind is .Source {
+        add_part(mut sub, if btrace.model.is_unspecified(node.addr) { "" } else { btrace.model.ip_text(node.addr) }, .Ash)
+        return sub
+    }
+    if is_silent(node) {
+        add_part(mut sub, "no reply", .Ash)
+        return sub
+    }
+    add_part(mut sub, rtt_text(node.avg_ns), if node.avg_ns >= 80_000_000 { .Ember } else { .Ash })
+    if node.loss_pct > 0.0 {
+        let loss = ""
+        loss.push_u64(std.f64.round(node.loss_pct).to_u64())
+        loss.push("% loss")
+        add_part(mut sub, loss, if node.loss_pct >= 50.0 { .Blood } else { .Ember })
+    }
+    if node.kind is .Destination {
+        add_part(mut sub, "dest", .Scarlet)
+    }
+    if is_loop(node, graph) {
+        add_part(mut sub, "loop", .Blood)
+    }
+    if node.nat_detected {
+        add_part(mut sub, btrace.graph.node_tags(node), .Scarlet)
+    } else {
+        add_part(mut sub, btrace.graph.node_tags(node), .Ember)
+    }
+    add_part(mut sub, flows_text(node.flows, total), .Ash)
+    if node.ttls.len() > 1 && !is_loop(node, graph) {
+        let ttls = node.ttls.clone()
+        ttls.sort()
+        let also = "ttl "
+        for i in 0..ttls.len() {
+            if i > 0 {
+                also.push(",")
+            }
+            also.push_u64(ttls[i].to_u64())
+        }
+        add_part(mut sub, also, .Ash)
+    }
+    sub
+}
+
+priv fn flow_total(graph: btrace.graph.PathGraph) -> u64 {
+    let n: u64 = 0
+    for p in graph.paths {
+        n += p.flows.len()
+    }
+    n
+}
+
+/// Label every node of `graph`, indexed by node id.
+pub fn labels(graph: btrace.graph.PathGraph, mut cache: btraceroute.rdns.Cache, dns: bool) -> Vec<Label> needs { btraceroute.rdns.NameSys } {
+    let total = flow_total(graph)
+    let out: Vec<Label> = []
+    for node in graph.nodes {
+        let sub = stats_of(node, graph, total)
+        let mark = Mark { tone: node_tone(node, graph), loss_pct: node_loss(node), source: node.kind is .Source, dest: node.kind is .Destination }
+        let rtt_ns = node.avg_ns
+        if node.kind is .Source {
+            out.push(Label { mark, rtt_ns, more: [], title: "src", alt: "", title_tone: .Bone, floor: 3, sub })
+            continue
+        }
+        if node.kind is .Silent {
+            out.push(Label { mark, rtt_ns, more: [], title: "*", alt: "", title_tone: .Ash, floor: 1, sub })
+            continue
+        }
+        let ip = btrace.model.ip_text(node.addr)
+        let name = if !dns {
+            ip.clone()
+        } else if node.hostname.len() > 0 && node.hostname != ip {
+            node.hostname.clone()
+        } else {
+            btraceroute.rdns.lookup(mut cache, node.addr, dns)
+        }
+        let tone = if node.kind is .Destination { Tone.Scarlet } else { Tone.Bone }
+        if name == ip {
+            let n = ip.len()
+            out.push(Label { mark, rtt_ns, more: [], title: ip, alt: "", title_tone: tone, floor: n, sub })
+        } else {
+            let alt = " ("
+            alt.push(ip)
+            alt.push(")")
+            let n = std.text.char_count(name)
+            out.push(Label { mark, rtt_ns, more: [], title: name, alt, title_tone: tone, floor: if n < NAME_FLOOR { n } else { NAME_FLOOR }, sub })
+        }
+    }
+    out
+}
